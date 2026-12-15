@@ -106,6 +106,52 @@
             margin-top: 4px;
         }
 
+        .auto-select-settings {
+            border: 2px solid #e0e0e0;
+            border-radius: 8px;
+            padding: 12px;
+            background: #f9f9f9;
+        }
+
+        .auto-select-settings .toggle-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 14px;
+            margin-bottom: 10px;
+        }
+
+        .auto-select-settings .toggle-row label {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 13px;
+            color: #333;
+            cursor: pointer;
+        }
+
+        .auto-select-settings .field-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+
+        .auto-select-settings .field-row > div {
+            flex: 1 1 160px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .auto-select-settings .field-row label {
+            font-size: 12px;
+            color: #555;
+            font-weight: 600;
+        }
+
+        .auto-select-settings input[type="number"] {
+            min-height: 36px;
+        }
+
         input[type="text"],
         input[type="number"],
         textarea,
@@ -856,6 +902,38 @@
                             <div class="help-text">支持多个 Clash 订阅源地址；同一时间只能 <b>启用一个</b>，全部关闭将自动启用「故障直连」兜底</div>
                         </div>
 
+                        <!-- 自动选择 / 故障转移 -->
+                        <div class="form-group">
+                            <label>节点自动选择 / 故障转移</label>
+                            <div class="auto-select-settings">
+                                <div class="toggle-row">
+                                    <label><input type="checkbox" id="autoSelectEnabled"> 启用自动切换</label>
+                                    <label><input type="checkbox" id="autoSelectAddUrlTest"> 注入 url-test（最低延迟）</label>
+                                    <label><input type="checkbox" id="autoSelectAddFallback"> 注入 fallback（故障转移）</label>
+                                    <label><input type="checkbox" id="autoSelectSkipIfExists"> 订阅已自带自动选择时跳过</label>
+                                </div>
+                                <div class="field-row">
+                                    <div>
+                                        <label for="autoSelectTestUrl">测速地址</label>
+                                        <input type="text" id="autoSelectTestUrl" placeholder="https://www.gstatic.com/generate_204">
+                                    </div>
+                                    <div>
+                                        <label for="autoSelectInterval">检测间隔（秒）</label>
+                                        <input type="number" id="autoSelectInterval" min="60" step="10" value="300">
+                                    </div>
+                                    <div>
+                                        <label for="autoSelectTolerance">延迟容差（毫秒）</label>
+                                        <input type="number" id="autoSelectTolerance" min="0" step="10" value="150">
+                                    </div>
+                                    <div>
+                                        <label for="autoSelectGroupPrefix">组名前缀（可选）</label>
+                                        <input type="text" id="autoSelectGroupPrefix" placeholder="留空即可">
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="help-text">拉取订阅后检测是否已有 url-test / automatic / fallback / load-balance；没有则自动添加，并加入各节点选择组供手动切换。客户端需使用支持这些组类型的 Clash/Mihomo 内核。</div>
+                        </div>
+
                         <!-- WireGuard 配置（单组模式） -->
                         <div class="form-group">
                             <label>WireGuard 配置</label>
@@ -1158,7 +1236,17 @@
                 });
 
                 renderWgProfilesFromConfig(config.wgProfiles);
-                document.getElementById('prependRules').value = config.prependRules.join('\n');
+                document.getElementById('prependRules').value = (config.prependRules || []).join('\n');
+
+                const as = config.autoSelect || {};
+                document.getElementById('autoSelectEnabled').checked = as.enabled !== false;
+                document.getElementById('autoSelectAddUrlTest').checked = as.addUrlTest !== false;
+                document.getElementById('autoSelectAddFallback').checked = as.addFallback !== false;
+                document.getElementById('autoSelectSkipIfExists').checked = as.skipIfSubscriptionHasAutoSelect !== false;
+                document.getElementById('autoSelectTestUrl').value = as.testUrl || 'https://www.gstatic.com/generate_204';
+                document.getElementById('autoSelectInterval').value = as.interval || 300;
+                document.getElementById('autoSelectTolerance').value = as.tolerance || 150;
+                document.getElementById('autoSelectGroupPrefix').value = as.groupPrefix || '';
 
                 if (showMessage) {
                     showToast('配置加载成功', 'success');
@@ -1243,10 +1331,24 @@
 
             const wgProfiles = collectWgProfiles();
 
+            const numOr = (id, fallback) => {
+                const n = Number(document.getElementById(id).value);
+                return Number.isFinite(n) && n >= 0 ? n : fallback;
+            };
             const newConfig = {
                 configUrls,
                 wgProfiles,
-                prependRules
+                prependRules,
+                autoSelect: {
+                    enabled: document.getElementById('autoSelectEnabled').checked,
+                    addUrlTest: document.getElementById('autoSelectAddUrlTest').checked,
+                    addFallback: document.getElementById('autoSelectAddFallback').checked,
+                    skipIfSubscriptionHasAutoSelect: document.getElementById('autoSelectSkipIfExists').checked,
+                    testUrl: document.getElementById('autoSelectTestUrl').value.trim() || 'https://www.gstatic.com/generate_204',
+                    interval: Math.max(60, numOr('autoSelectInterval', 300)),
+                    tolerance: numOr('autoSelectTolerance', 150),
+                    groupPrefix: document.getElementById('autoSelectGroupPrefix').value.trim()
+                }
             };
 
             try {

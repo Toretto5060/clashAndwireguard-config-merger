@@ -10,7 +10,12 @@ const {
   createEmptyConfig
 } = require('./config-merger');
 const { readStaleRemoteCache, writeRemoteCacheSuccess } = require('./remote-subscription-cache');
-const { loadConfig, saveConfig, validateConfig } = require('./config-manager');
+const {
+  loadConfig,
+  saveConfig,
+  validateConfig,
+  normalizeAutoSelectConfig
+} = require('./config-manager');
 const {
   createToken,
   getTokenRecord,
@@ -249,7 +254,7 @@ function maskUrlForUi(url) {
 /**
  * 生成订阅信息 YAML 注释（含拉取状态、时间、打码 URL）
  * @param {Array} allSubscriptionInfos
- * @param {{ remoteFetchOk: boolean, usedStaleRemote: boolean, subscriptionDataUpdatedAt: number|null, lastAttemptAt: number }} meta
+ * @param {{ remoteFetchOk: boolean, usedStaleRemote: boolean, subscriptionDataUpdatedAt: number|null, lastAttemptAt: number, allAutoSelectInfos?: Array, autoSelectInjection?: object }} meta
  */
 function generateAllSubscriptionComment(allSubscriptionInfos, meta) {
   const lines = [];
@@ -257,7 +262,9 @@ function generateAllSubscriptionComment(allSubscriptionInfos, meta) {
     remoteFetchOk,
     usedStaleRemote,
     subscriptionDataUpdatedAt,
-    lastAttemptAt
+    lastAttemptAt,
+    allAutoSelectInfos,
+    autoSelectInjection
   } = meta;
 
   lines.push('# ========================================');
@@ -293,10 +300,23 @@ function generateAllSubscriptionComment(allSubscriptionInfos, meta) {
     if (info.remainingFormatted) lines.push(`#   剩余流量: ${info.remainingFormatted}`);
     if (info.expireFormatted) lines.push(`#   到期时间: ${info.expireFormatted}`);
 
+    const autoInfo = (allAutoSelectInfos || [])[index];
+    if (autoInfo) {
+      lines.push(`#   自动选择: ${autoInfo.hasAutoSelect ? '订阅源自带 (' + autoInfo.types.join(', ') + ')' : '订阅源未自带'}`);
+    }
+
     if (index < (allSubscriptionInfos || []).length - 1) {
       lines.push('#   ---');
     }
   });
+
+  if (remoteFetchOk && autoSelectInjection) {
+    if (autoSelectInjection.injected) {
+      lines.push(`# 自动故障转移: 已注入 ${autoSelectInjection.groups.join(' / ')}（${autoSelectInjection.proxyCount} 个候选节点）`);
+    } else {
+      lines.push(`# 自动故障转移: 未注入（${autoSelectInjection.reason || '无需注入'}）`);
+    }
+  }
 
   lines.push('# ========================================');
   lines.push('');
@@ -500,7 +520,8 @@ app.post('/api/config', requireAuth, (req, res) => {
       });
     }
     
-    // 保存配置
+    // 保存配置：补上自动选择默认项，避免旧前端/API 调用遗漏字段
+    newConfig.autoSelect = normalizeAutoSelectConfig(newConfig.autoSelect);
     if (saveConfig(newConfig)) {
       appConfig = newConfig;
       console.log('配置已更新');
@@ -833,7 +854,7 @@ app.get('/config/:configName/:token', async (req, res) => {
 
     let fetchPack;
     try {
-      fetchPack = await fetchAndMergeConfigs(appConfig.configUrls);
+      fetchPack = await fetchAndMergeConfigs(appConfig.configUrls, appConfig.autoSelect);
     } catch (err) {
       console.error('拉取远程订阅异常:', err.message);
       fetchPack = {
@@ -848,6 +869,8 @@ app.get('/config/:configName/:token', async (req, res) => {
     let baseConfig;
     let subscriptionInfo;
     let allSubscriptionInfos;
+    let allAutoSelectInfos;
+    let autoSelectInjection;
     let usedStaleRemote = false;
     let subscriptionDataUpdatedAt = null;
 
@@ -855,11 +878,15 @@ app.get('/config/:configName/:token', async (req, res) => {
       baseConfig = fetchPack.config;
       subscriptionInfo = fetchPack.subscriptionInfo;
       allSubscriptionInfos = fetchPack.allSubscriptionInfos;
+      allAutoSelectInfos = fetchPack.allAutoSelectInfos;
+      autoSelectInjection = fetchPack.autoSelectInjection;
       subscriptionDataUpdatedAt = lastAttemptAt;
       // 仅缓存「远程订阅合并」结果，切勿改为 finalConfig：否则下次会从已含 WG/规则的底稿再注入，导致重复叠加
       writeRemoteCacheSuccess(appConfig.configUrls, {
         config: baseConfig,
         allSubscriptionInfos,
+        allAutoSelectInfos,
+        autoSelectInjection,
         subscriptionInfo,
         dataUpdatedAt: subscriptionDataUpdatedAt
       });
@@ -870,6 +897,8 @@ app.get('/config/:configName/:token', async (req, res) => {
         baseConfig = stale.config;
         subscriptionInfo = stale.subscriptionInfo;
         allSubscriptionInfos = stale.allSubscriptionInfos;
+        allAutoSelectInfos = stale.allAutoSelectInfos;
+        autoSelectInjection = stale.autoSelectInjection;
         subscriptionDataUpdatedAt = stale.dataUpdatedAt;
         usedStaleRemote = true;
         console.log('⚠️ 远程订阅全部拉取失败，使用上次成功缓存的合并结果');
@@ -979,7 +1008,9 @@ app.get('/config/:configName/:token', async (req, res) => {
       remoteFetchOk,
       usedStaleRemote,
       subscriptionDataUpdatedAt,
-      lastAttemptAt
+      lastAttemptAt,
+      allAutoSelectInfos,
+      autoSelectInjection
     });
     yamlConfig = infoComment + yamlConfig;
 

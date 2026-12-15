@@ -33,6 +33,26 @@ function normalizeConfigUrls(arr) {
     .filter(item => item.url);
 }
 
+function normalizeAutoSelectConfig(raw) {
+  const value = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: value.enabled !== false,
+    addUrlTest: value.addUrlTest !== false,
+    addFallback: value.addFallback !== false,
+    skipIfSubscriptionHasAutoSelect: value.skipIfSubscriptionHasAutoSelect !== false,
+    testUrl: typeof value.testUrl === 'string' && value.testUrl.trim()
+      ? value.testUrl.trim()
+      : 'https://www.gstatic.com/generate_204',
+    interval: Number.isFinite(value.interval) && value.interval >= 60
+      ? Math.floor(value.interval)
+      : 300,
+    tolerance: Number.isFinite(value.tolerance) && value.tolerance >= 0
+      ? Math.floor(value.tolerance)
+      : 150,
+    groupPrefix: typeof value.groupPrefix === 'string' ? value.groupPrefix.trim() : ''
+  };
+}
+
 function normalizeWgProfile(p, index) {
   const dns = Array.isArray(p.wgDns) && p.wgDns.length > 0
     ? p.wgDns.map(d => (typeof d === 'string' ? d.trim() : '')).filter(Boolean)
@@ -60,10 +80,13 @@ function migrateConfig(raw) {
     'DOMAIN-KEYWORD,local,🏠 Home'
   ];
 
+  const autoSelect = normalizeAutoSelectConfig(raw.autoSelect);
+
   if (Array.isArray(raw.wgProfiles) && raw.wgProfiles.length > 0) {
     return {
       configUrls: urls,
       prependRules: rules,
+      autoSelect,
       wgProfiles: raw.wgProfiles.map((p, i) => normalizeWgProfile(p, i))
     };
   }
@@ -71,6 +94,7 @@ function migrateConfig(raw) {
   return {
     configUrls: urls,
     prependRules: rules,
+    autoSelect,
     wgProfiles: [
       normalizeWgProfile({
         id: 'wg-migrated',
@@ -202,6 +226,31 @@ function validateConfig(config) {
     }
   }
 
+  if (config.autoSelect != null) {
+    if (typeof config.autoSelect !== 'object' || Array.isArray(config.autoSelect)) {
+      errors.push('autoSelect 必须是对象');
+    } else {
+      const as = config.autoSelect;
+      ['enabled', 'addUrlTest', 'addFallback', 'skipIfSubscriptionHasAutoSelect'].forEach(key => {
+        if (as[key] != null && typeof as[key] !== 'boolean') {
+          errors.push(`autoSelect.${key} 必须是布尔值`);
+        }
+      });
+      if (as.testUrl != null && (typeof as.testUrl !== 'string' || !/^https?:\/\//i.test(as.testUrl.trim()))) {
+        errors.push('autoSelect.testUrl 必须是以 http(s):// 开头的 URL');
+      }
+      if (as.interval != null && (!Number.isFinite(as.interval) || as.interval < 60)) {
+        errors.push('autoSelect.interval 必须是不小于 60 的数字');
+      }
+      if (as.tolerance != null && (!Number.isFinite(as.tolerance) || as.tolerance < 0)) {
+        errors.push('autoSelect.tolerance 必须是不小于 0 的数字');
+      }
+      if (as.groupPrefix != null && typeof as.groupPrefix !== 'string') {
+        errors.push('autoSelect.groupPrefix 必须是字符串');
+      }
+    }
+  }
+
   if (!Array.isArray(config.prependRules)) {
     errors.push('prependRules 必须是数组');
   }
@@ -255,6 +304,7 @@ module.exports = {
   normalizeWgProfile,
   normalizeConfigUrlItem,
   normalizeConfigUrls,
-  newProfileId
+  newProfileId,
+  normalizeAutoSelectConfig
 };
 

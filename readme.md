@@ -9,6 +9,7 @@
 ## 功能特性
 
 - 合并远程 Clash 订阅（支持多个订阅源）
+- 自动检测订阅是否包含 `url-test` / `automatic` / `fallback` / `load-balance`；缺少时自动生成 `♻️ 自动选择`（最低延迟）和 `♻️ 故障转移` 组，实现节点不通/质量差时自动切换
 - 将 `conf/` 下 WireGuard `.conf` 自动转换为 Clash `wireguard` 节点
 - Web 登录保护 + Token 订阅管理
 - 通过宿主机脚本新增/删除 WireGuard 客户端
@@ -100,6 +101,13 @@ docker-compose up -d
 - 确认 `conf/` 已正确挂载到 `/app/conf`
 - 确认 `.conf` 文件格式合法且包含必要字段（私钥、地址、对端）
 - 检查容器日志中的解析报错
+
+### 4) 订阅没有自动切换节点
+
+- 在 Web 管理页确认「节点自动选择 / 故障转移」中的「启用自动切换」已勾选
+- 若订阅已自带 `url-test` / `automatic` / `fallback` / `load-balance` 且勾选了「订阅已自带自动选择时跳过」，本工具不会重复注入
+- 在订阅 YAML 顶部注释中查看检测结果与注入原因；确保客户端内核支持 `url-test` / `fallback` 组
+- 国内网络建议把测速地址改为可稳定访问的 URL（如 `https://www.baidu.com`）
 
 ## 开发与调试
 

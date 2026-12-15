@@ -1,6 +1,36 @@
 const axios = require('axios');
 const yaml = require('js-yaml');
 
+// 节点自动选择相关常量
+const AUTO_SELECT_GROUP_TYPES = ['url-test', 'fallback', 'load-balance', 'automatic'];
+const AUTO_TEST_URL = 'https://www.gstatic.com/generate_204';
+const AUTO_TEST_INTERVAL = 300;
+const AUTO_TEST_TOLERANCE = 150;
+const AUTO_URL_TEST_GROUP = '♻️ 自动选择';
+const AUTO_FALLBACK_GROUP = '♻️ 故障转移';
+
+function normalizeAutoSelectOptions(raw) {
+  const options = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: options.enabled !== false,
+    addUrlTest: options.addUrlTest !== false,
+    addFallback: options.addFallback !== false,
+    skipIfSubscriptionHasAutoSelect: options.skipIfSubscriptionHasAutoSelect !== false,
+    testUrl: typeof options.testUrl === 'string' && options.testUrl.trim()
+      ? options.testUrl.trim()
+      : AUTO_TEST_URL,
+    interval: Number.isFinite(options.interval) && options.interval >= 60
+      ? Math.floor(options.interval)
+      : AUTO_TEST_INTERVAL,
+    tolerance: Number.isFinite(options.tolerance) && options.tolerance >= 0
+      ? Math.floor(options.tolerance)
+      : AUTO_TEST_TOLERANCE,
+    groupPrefix: typeof options.groupPrefix === 'string' && options.groupPrefix.trim()
+      ? options.groupPrefix.trim()
+      : ''
+  };
+}
+
 /**
  * 从 URL 拉取配置文件
  * @param {string} url - 配置文件 URL
@@ -31,13 +61,17 @@ async function fetchConfig(url) {
 
     // 提取订阅信息
     const subscriptionInfo = extractSubscriptionInfo(response.headers);
-    
+
+    // 检测该订阅源是否自带 url-test / fallback / load-balance 自动选择组
+    const autoSelect = detectAutoSelectGroups(config);
+
     console.log(`成功拉取配置: ${url}`);
     if (subscriptionInfo) {
       console.log('订阅信息:', subscriptionInfo);
     }
+    console.log(`订阅源自动选择检测 [${url}]: ${autoSelect.hasAutoSelect ? '已存在 (' + autoSelect.types.join(', ') + ')' : '不存在'}`);
     
-    return { config, subscriptionInfo };
+    return { config, subscriptionInfo, autoSelect };
   } catch (error) {
     console.error(`拉取配置失败 ${url}:`, error.message);
     return null;
@@ -119,8 +153,10 @@ function extractSubscriptionInfo(headers) {
  *   1. 没有任何 enabled 源（全部禁用）→ 返回「故障直连」兜底
  *   2. 有 enabled 源但全部拉取失败 → 返回「故障直连」兜底
  *   3. 至少一个成功 → 正常合并返回
+ * @param {object} [options] - 自动选择注入选项（来自 appConfig.autoSelect）
  */
-async function fetchAndMergeConfigs(urls) {
+async function fetchAndMergeConfigs(urls, options) {
+  const autoSelectOptions = normalizeAutoSelectOptions(options);
   const items = (Array.isArray(urls) ? urls : [])
     .map(u => (typeof u === 'string' ? { url: u, enabled: true } : u))
     .filter(it => it && typeof it.url === 'string' && it.url.trim() && it.enabled === true);
@@ -132,6 +168,7 @@ async function fetchAndMergeConfigs(urls) {
 
   const configs = [];
   const allSubscriptionInfos = [];
+  const allAutoSelectInfos = [];
   let successCount = 0;
 
   for (const item of items) {
@@ -140,6 +177,12 @@ async function fetchAndMergeConfigs(urls) {
     if (result) {
       successCount++;
       configs.push(result.config);
+      const autoSelectInfo = {
+        url,
+        hasAutoSelect: !!(result.autoSelect && result.autoSelect.hasAutoSelect),
+        types: result.autoSelect && Array.isArray(result.autoSelect.types) ? result.autoSelect.types : []
+      };
+      allAutoSelectInfos.push(autoSelectInfo);
       if (result.subscriptionInfo) {
         // 添加订阅地址信息
         result.subscriptionInfo.url = url;
@@ -156,6 +199,8 @@ async function fetchAndMergeConfigs(urls) {
   // 合并配置
   const mergedConfig = mergeConfigs(configs);
 
+  const injection = injectAutoSelectGroups(mergedConfig, autoSelectOptions, allAutoSelectInfos);
+
   // 第一个订阅源用于响应头
   const firstSubscriptionInfo = allSubscriptionInfos.length > 0 ? allSubscriptionInfos[0] : null;
 
@@ -163,8 +208,142 @@ async function fetchAndMergeConfigs(urls) {
     config: mergedConfig,
     subscriptionInfo: firstSubscriptionInfo,
     allSubscriptionInfos: allSubscriptionInfos,
+    allAutoSelectInfos,
+    autoSelectInjection: injection,
     remoteFetchOk: true
   };
+}
+
+/**
+ * 检测配置中是否已存在自动选择代理组
+ * 仅 select 不算自动选择（需要用户手动点选）
+ */
+function detectAutoSelectGroups(config) {
+  const groups = config && Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : [];
+  const types = [];
+  groups.forEach(group => {
+    if (!group || typeof group !== 'object') return;
+    const type = typeof group.type === 'string' ? group.type.toLowerCase() : '';
+    if (AUTO_SELECT_GROUP_TYPES.includes(type) && !types.includes(type)) {
+      types.push(type);
+    }
+  });
+  return { hasAutoSelect: types.length > 0, types };
+}
+
+/**
+ * 从代理组里收集可作为故障转移候选的节点名
+ */
+function collectCandidateProxies(groups) {
+  const candidates = [];
+  const seen = new Set();
+  (Array.isArray(groups) ? groups : []).forEach(group => {
+    if (!group || typeof group !== 'object') return;
+    const type = typeof group.type === 'string' ? group.type.toLowerCase() : '';
+    if (AUTO_SELECT_GROUP_TYPES.includes(type)) return;
+    (Array.isArray(group.proxies) ? group.proxies : []).forEach(proxy => {
+      if (typeof proxy !== 'string' || !proxy || seen.has(proxy)) return;
+      if (proxy === 'DIRECT' || proxy === 'REJECT' || proxy === '直连' || proxy === '故障直连') return;
+      seen.add(proxy);
+      candidates.push(proxy);
+    });
+  });
+  return candidates;
+}
+
+/**
+ * 若订阅源未提供自动选择组，则注入 url-test / fallback 组
+ * 返回注入摘要，供订阅 YAML 顶部注释与调试使用
+ */
+function injectAutoSelectGroups(config, options, autoSelectInfos) {
+  const result = {
+    enabled: options.enabled,
+    injected: false,
+    reason: '',
+    urlTestGroup: null,
+    fallbackGroup: null,
+    proxyCount: 0,
+    groups: []
+  };
+  if (!options.enabled) {
+    result.reason = '自动选择功能已关闭';
+    return result;
+  }
+  if (options.skipIfSubscriptionHasAutoSelect &&
+      (autoSelectInfos || []).some(info => info && info.hasAutoSelect)) {
+    result.reason = '订阅源已包含自动选择组，跳过注入';
+    return result;
+  }
+
+  const groups = Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : [];
+  const existingNames = new Set(groups.map(g => g && g.name).filter(Boolean));
+  const prefix = options.groupPrefix ? `${options.groupPrefix} ` : '';
+  const healthOptions = {
+    url: options.testUrl,
+    interval: options.interval,
+    tolerance: options.tolerance
+  };
+
+  const candidates = collectCandidateProxies(groups);
+  if (candidates.length === 0) {
+    result.reason = '未找到可作为自动切换候选的节点，跳过注入';
+    return result;
+  }
+
+  if (options.addUrlTest) {
+    const urlTestName = uniqueName(`${prefix}${AUTO_URL_TEST_GROUP}`, existingNames);
+    groups.push({
+      name: urlTestName,
+      type: 'url-test',
+      proxies: [...candidates],
+      ...healthOptions
+    });
+    result.urlTestGroup = urlTestName;
+  }
+
+  if (options.addFallback) {
+    const fallbackName = uniqueName(`${prefix}${AUTO_FALLBACK_GROUP}`, existingNames);
+    groups.push({
+      name: fallbackName,
+      type: 'fallback',
+      proxies: [...candidates],
+      ...healthOptions
+    });
+    result.fallbackGroup = fallbackName;
+  }
+
+  if (!result.urlTestGroup && !result.fallbackGroup) {
+    result.reason = 'url-test 与 fallback 均未启用，跳过注入';
+    return result;
+  }
+
+  // 仅影响用户当前手选的节点：原 select 组里若包含候选节点，追加快捷入口
+  groups.forEach(group => {
+    if (!group || group.type !== 'select' || !Array.isArray(group.proxies)) return;
+    if (!group.proxies.some(p => candidates.includes(p))) return;
+    if (result.urlTestGroup && !group.proxies.includes(result.urlTestGroup)) {
+      group.proxies.push(result.urlTestGroup);
+    }
+    if (result.fallbackGroup && !group.proxies.includes(result.fallbackGroup)) {
+      group.proxies.push(result.fallbackGroup);
+    }
+  });
+
+  config['proxy-groups'] = groups;
+  result.injected = true;
+  result.proxyCount = candidates.length;
+  result.groups = [result.urlTestGroup, result.fallbackGroup].filter(Boolean);
+  return result;
+}
+
+function uniqueName(baseName, existingNames) {
+  let name = baseName;
+  let suffix = 2;
+  while (existingNames.has(name)) {
+    name = `${baseName} ${suffix++}`;
+  }
+  existingNames.add(name);
+  return name;
 }
 
 /**
@@ -378,6 +557,9 @@ module.exports = {
   createEmptyConfig,
   buildDirectFallback,
   appendWireGuardConfig,
-  appendMultipleWireGuardProfiles
+  appendMultipleWireGuardProfiles,
+  detectAutoSelectGroups,
+  injectAutoSelectGroups,
+  normalizeAutoSelectOptions
 };
 

@@ -40,6 +40,8 @@ function readStaleRemoteCache(urls) {
     return {
       config: deepClone(e.config),
       allSubscriptionInfos: deepClone(e.allSubscriptionInfos || []),
+      allAutoSelectInfos: deepClone(e.allAutoSelectInfos || []),
+      autoSelectInjection: e.autoSelectInjection ? deepClone(e.autoSelectInjection) : null,
       subscriptionInfo: e.subscriptionInfo ? deepClone(e.subscriptionInfo) : null,
       dataUpdatedAt: typeof e.dataUpdatedAt === 'number' ? e.dataUpdatedAt : null
     };
@@ -61,6 +63,8 @@ function writeRemoteCacheSuccess(urls, payload) {
     data.entries[key] = {
       config: deepClone(payload.config),
       allSubscriptionInfos: deepClone(payload.allSubscriptionInfos || []),
+      allAutoSelectInfos: deepClone(payload.allAutoSelectInfos || []),
+      autoSelectInjection: payload.autoSelectInjection ? deepClone(payload.autoSelectInjection) : null,
       subscriptionInfo: payload.subscriptionInfo ? deepClone(payload.subscriptionInfo) : null,
       dataUpdatedAt: payload.dataUpdatedAt
     };
