@@ -233,22 +233,59 @@ function detectAutoSelectGroups(config) {
 
 /**
  * 从代理组里收集可作为故障转移候选的节点名
+ * 关键：必须排除「代理组名」——否则 url-test/fallback 组引用某个 select 组，
+ * 而该 select 组又被塞入自动组入口，Clash 会报 loop is detected。
+ * proxyNames 为真实节点白名单（来自 config.proxies）；为空时退化为仅排除组名。
  */
-function collectCandidateProxies(groups) {
+function collectCandidateProxies(groups, proxyNames) {
   const candidates = [];
   const seen = new Set();
-  (Array.isArray(groups) ? groups : []).forEach(group => {
+  const groupList = Array.isArray(groups) ? groups : [];
+  const groupNames = new Set(
+    groupList.filter(g => g && typeof g.name === 'string').map(g => g.name)
+  );
+  const nodeSet = Array.isArray(proxyNames) && proxyNames.length > 0
+    ? new Set(proxyNames.filter(n => typeof n === 'string' && n))
+    : null;
+
+  groupList.forEach(group => {
     if (!group || typeof group !== 'object') return;
     const type = typeof group.type === 'string' ? group.type.toLowerCase() : '';
     if (AUTO_SELECT_GROUP_TYPES.includes(type)) return;
     (Array.isArray(group.proxies) ? group.proxies : []).forEach(proxy => {
       if (typeof proxy !== 'string' || !proxy || seen.has(proxy)) return;
       if (proxy === 'DIRECT' || proxy === 'REJECT' || proxy === '直连' || proxy === '故障直连') return;
+      // 组名不能作为 url-test/fallback 的成员，否则与自身入口形成环
+      if (groupNames.has(proxy)) return;
+      // 白名单非空时只保留真实存在的节点
+      if (nodeSet && !nodeSet.has(proxy)) return;
       seen.add(proxy);
       candidates.push(proxy);
     });
   });
   return candidates;
+}
+
+const DIRECT_PROXY_NAMES = new Set(['DIRECT', 'REJECT', '直连', '直接连接', '故障直连']);
+
+/**
+ * 判断一个 select 组是否「实质包含真实节点」。
+ * 只含 DIRECT/直连别名、或只嵌套其他组但那些组最终也只有 DIRECT 的，返回 false，
+ * 这类组不应插入自动选择/故障转移入口。
+ * nodeSet 为真实节点名集合；groupByName 用于递归展开组引用。
+ */
+function groupHasRealProxy(group, groupByName, nodeSet, visited = new Set()) {
+  if (!group || group.type !== 'select' || !Array.isArray(group.proxies)) return false;
+  if (visited.has(group.name)) return false;
+  visited.add(group.name);
+  for (const p of group.proxies) {
+    if (typeof p !== 'string' || !p) continue;
+    if (DIRECT_PROXY_NAMES.has(p)) continue;
+    if (nodeSet && nodeSet.has(p)) return true;
+    const nested = groupByName.get(p);
+    if (nested && groupHasRealProxy(nested, groupByName, nodeSet, visited)) return true;
+  }
+  return false;
 }
 
 /**
@@ -284,15 +321,19 @@ function injectAutoSelectGroups(config, options, autoSelectInfos) {
     tolerance: options.tolerance
   };
 
-  const candidates = collectCandidateProxies(groups);
+  const proxyNames = Array.isArray(config.proxies)
+    ? config.proxies.map(p => p && p.name).filter(n => typeof n === 'string' && n)
+    : [];
+  const candidates = collectCandidateProxies(groups, proxyNames);
   if (candidates.length === 0) {
     result.reason = '未找到可作为自动切换候选的节点，跳过注入';
     return result;
   }
 
+  const newAutoGroups = [];
   if (options.addUrlTest) {
     const urlTestName = uniqueName(`${prefix}${AUTO_URL_TEST_GROUP}`, existingNames);
-    groups.push({
+    newAutoGroups.push({
       name: urlTestName,
       type: 'url-test',
       proxies: [...candidates],
@@ -303,7 +344,7 @@ function injectAutoSelectGroups(config, options, autoSelectInfos) {
 
   if (options.addFallback) {
     const fallbackName = uniqueName(`${prefix}${AUTO_FALLBACK_GROUP}`, existingNames);
-    groups.push({
+    newAutoGroups.push({
       name: fallbackName,
       type: 'fallback',
       proxies: [...candidates],
@@ -317,17 +358,25 @@ function injectAutoSelectGroups(config, options, autoSelectInfos) {
     return result;
   }
 
-  // 仅影响用户当前手选的节点：原 select 组里若包含候选节点，追加快捷入口
+  // 给「实质包含真实节点」的 select 组在最前面插入快捷入口（自动选择 → 故障转移）
+  // 纯 DIRECT 别名组（直连/直接连接/故障直连等）不插入——那里插自动选择没有意义。
+  // 纯嵌套组（如「🔰国外流量」只含「🚀 节点选择」）若最终指向真实节点则插入。
+  // 自动组本身只引用真实节点，不会成环。
+  const shortcuts = [result.urlTestGroup, result.fallbackGroup].filter(Boolean);
+  const groupByName = new Map(groups.filter(g => g && g.name).map(g => [g.name, g]));
+  const realNodeNames = proxyNames.length > 0 ? new Set(proxyNames) : null;
   groups.forEach(group => {
-    if (!group || group.type !== 'select' || !Array.isArray(group.proxies)) return;
-    if (!group.proxies.some(p => candidates.includes(p))) return;
-    if (result.urlTestGroup && !group.proxies.includes(result.urlTestGroup)) {
-      group.proxies.push(result.urlTestGroup);
-    }
-    if (result.fallbackGroup && !group.proxies.includes(result.fallbackGroup)) {
-      group.proxies.push(result.fallbackGroup);
-    }
+    if (!groupHasRealProxy(group, groupByName, realNodeNames)) return;
+    shortcuts.forEach(name => {
+      const idx = group.proxies.indexOf(name);
+      if (idx !== -1) group.proxies.splice(idx, 1);
+    });
+    group.proxies.unshift(...shortcuts);
   });
+
+  // 自动组放到列表最前面；后续 WireGuard 组注入时也用 unshift，
+  // 最终顺序为：WireGuard 组 → 自动选择 → 故障转移 → 订阅原有组
+  groups.unshift(...newAutoGroups);
 
   config['proxy-groups'] = groups;
   result.injected = true;
