@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const yaml = require('js-yaml');
 
 // 配置文件路径
 const CONFIG_FILE = process.env.CONFIG_FILE || path.join(__dirname, 'data', 'config.json');
@@ -33,12 +34,72 @@ function normalizeConfigUrls(arr) {
     .filter(item => item.url);
 }
 
+/**
+ * 解析用户填写的「故障转移组 YAML」片段。
+ * 支持顶层：proxies（节点数组）、proxy-providers（对象）、proxy-groups（非空数组）。
+ * 返回 { ok, errors, proxies, providers, groups }，解析失败不抛异常，由 validateConfig 收集错误。
+ */
+function parseFallbackYaml(text) {
+  const result = { ok: false, errors: [], proxies: [], providers: {}, groups: [] };
+  if (typeof text !== 'string' || !text.trim()) {
+    result.ok = true;
+    return result;
+  }
+  let parsed;
+  try {
+    parsed = yaml.load(text);
+  } catch (e) {
+    result.errors.push(`autoSelect.fallbackYaml YAML 解析失败: ${e.message}`);
+    return result;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    result.errors.push('autoSelect.fallbackYaml 顶层必须是 YAML 对象');
+    return result;
+  }
+  if (parsed.proxies != null) {
+    if (!Array.isArray(parsed.proxies)) {
+      result.errors.push('autoSelect.fallbackYaml.proxies 必须是数组');
+    } else {
+      parsed.proxies.forEach((p, i) => {
+        if (!p || typeof p !== 'object' || typeof p.name !== 'string' || !p.name.trim()) {
+          result.errors.push(`autoSelect.fallbackYaml.proxies[${i}] 缺少有效的 name`);
+        } else {
+          result.proxies.push(p);
+        }
+      });
+    }
+  }
+  if (parsed['proxy-providers'] != null) {
+    if (typeof parsed['proxy-providers'] !== 'object' || Array.isArray(parsed['proxy-providers'])) {
+      result.errors.push('autoSelect.fallbackYaml.proxy-providers 必须是对象');
+    } else {
+      result.providers = parsed['proxy-providers'];
+    }
+  }
+  if (!Array.isArray(parsed['proxy-groups']) || parsed['proxy-groups'].length === 0) {
+    result.errors.push('autoSelect.fallbackYaml.proxy-groups 必须是非空数组');
+  } else {
+    parsed['proxy-groups'].forEach((g, i) => {
+      if (!g || typeof g !== 'object' || typeof g.name !== 'string' || !g.name.trim()) {
+        result.errors.push(`autoSelect.fallbackYaml.proxy-groups[${i}] 缺少有效的 name`);
+      } else if (typeof g.type !== 'string' || !g.type.trim()) {
+        result.errors.push(`autoSelect.fallbackYaml.proxy-groups[${i}] 缺少有效的 type`);
+      } else {
+        result.groups.push(g);
+      }
+    });
+  }
+  result.ok = result.errors.length === 0;
+  return result;
+}
+
 function normalizeAutoSelectConfig(raw) {
   const value = raw && typeof raw === 'object' ? raw : {};
   return {
     enabled: value.enabled !== false,
     addUrlTest: value.addUrlTest !== false,
-    addFallback: value.addFallback !== false,
+    addFallback: value.addFallback === true,
+    addMasterSwitch: value.addMasterSwitch !== false,
     skipIfSubscriptionHasAutoSelect: value.skipIfSubscriptionHasAutoSelect !== false,
     testUrl: typeof value.testUrl === 'string' && value.testUrl.trim()
       ? value.testUrl.trim()
@@ -49,7 +110,8 @@ function normalizeAutoSelectConfig(raw) {
     tolerance: Number.isFinite(value.tolerance) && value.tolerance >= 0
       ? Math.floor(value.tolerance)
       : 150,
-    groupPrefix: typeof value.groupPrefix === 'string' ? value.groupPrefix.trim() : ''
+    groupPrefix: typeof value.groupPrefix === 'string' ? value.groupPrefix.trim() : '',
+    fallbackYaml: typeof value.fallbackYaml === 'string' ? value.fallbackYaml : ''
   };
 }
 
@@ -231,7 +293,7 @@ function validateConfig(config) {
       errors.push('autoSelect 必须是对象');
     } else {
       const as = config.autoSelect;
-      ['enabled', 'addUrlTest', 'addFallback', 'skipIfSubscriptionHasAutoSelect'].forEach(key => {
+      ['enabled', 'addUrlTest', 'addFallback', 'addMasterSwitch', 'skipIfSubscriptionHasAutoSelect'].forEach(key => {
         if (as[key] != null && typeof as[key] !== 'boolean') {
           errors.push(`autoSelect.${key} 必须是布尔值`);
         }
@@ -247,6 +309,12 @@ function validateConfig(config) {
       }
       if (as.groupPrefix != null && typeof as.groupPrefix !== 'string') {
         errors.push('autoSelect.groupPrefix 必须是字符串');
+      }
+      if (as.fallbackYaml != null && typeof as.fallbackYaml !== 'string') {
+        errors.push('autoSelect.fallbackYaml 必须是字符串');
+      } else if (typeof as.fallbackYaml === 'string' && as.fallbackYaml.trim()) {
+        const parsedFallback = parseFallbackYaml(as.fallbackYaml);
+        errors.push(...parsedFallback.errors);
       }
     }
   }
@@ -305,6 +373,7 @@ module.exports = {
   normalizeConfigUrlItem,
   normalizeConfigUrls,
   newProfileId,
-  normalizeAutoSelectConfig
+  normalizeAutoSelectConfig,
+  parseFallbackYaml
 };
 

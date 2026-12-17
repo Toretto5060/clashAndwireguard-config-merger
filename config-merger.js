@@ -1,5 +1,6 @@
 const axios = require('axios');
 const yaml = require('js-yaml');
+const { parseFallbackYaml } = require('./config-manager');
 
 // 节点自动选择相关常量
 const AUTO_SELECT_GROUP_TYPES = ['url-test', 'fallback', 'load-balance', 'automatic'];
@@ -8,13 +9,18 @@ const AUTO_TEST_INTERVAL = 300;
 const AUTO_TEST_TOLERANCE = 150;
 const AUTO_URL_TEST_GROUP = '♻️ 自动选择';
 const AUTO_FALLBACK_GROUP = '♻️ 故障转移';
+const AUTO_MASTER_GROUP = '🚀 手动选择';
+// 「直连」别名组常显（不依赖 WireGuard），带小火箭图标；总开关内引用同名
+const DIRECT_LABEL = '🚀 直连';
+const MASTER_DIRECT_OPTION = DIRECT_LABEL;
 
 function normalizeAutoSelectOptions(raw) {
   const options = raw && typeof raw === 'object' ? raw : {};
   return {
     enabled: options.enabled !== false,
     addUrlTest: options.addUrlTest !== false,
-    addFallback: options.addFallback !== false,
+    addFallback: options.addFallback === true,
+    addMasterSwitch: options.addMasterSwitch !== false,
     skipIfSubscriptionHasAutoSelect: options.skipIfSubscriptionHasAutoSelect !== false,
     testUrl: typeof options.testUrl === 'string' && options.testUrl.trim()
       ? options.testUrl.trim()
@@ -27,7 +33,8 @@ function normalizeAutoSelectOptions(raw) {
       : AUTO_TEST_TOLERANCE,
     groupPrefix: typeof options.groupPrefix === 'string' && options.groupPrefix.trim()
       ? options.groupPrefix.trim()
-      : ''
+      : '',
+    fallbackYaml: typeof options.fallbackYaml === 'string' ? options.fallbackYaml : ''
   };
 }
 
@@ -254,7 +261,7 @@ function collectCandidateProxies(groups, proxyNames) {
     if (AUTO_SELECT_GROUP_TYPES.includes(type)) return;
     (Array.isArray(group.proxies) ? group.proxies : []).forEach(proxy => {
       if (typeof proxy !== 'string' || !proxy || seen.has(proxy)) return;
-      if (proxy === 'DIRECT' || proxy === 'REJECT' || proxy === '直连' || proxy === '故障直连') return;
+      if (proxy === 'DIRECT' || proxy === 'REJECT' || proxy === '直连' || proxy === '故障直连' || proxy === DIRECT_LABEL) return;
       // 组名不能作为 url-test/fallback 的成员，否则与自身入口形成环
       if (groupNames.has(proxy)) return;
       // 白名单非空时只保留真实存在的节点
@@ -266,7 +273,7 @@ function collectCandidateProxies(groups, proxyNames) {
   return candidates;
 }
 
-const DIRECT_PROXY_NAMES = new Set(['DIRECT', 'REJECT', '直连', '直接连接', '故障直连']);
+const DIRECT_PROXY_NAMES = new Set(['DIRECT', 'REJECT', '直连', '直接连接', '故障直连', DIRECT_LABEL]);
 
 /**
  * 判断一个 select 组是否「实质包含真实节点」。
@@ -299,6 +306,8 @@ function injectAutoSelectGroups(config, options, autoSelectInfos) {
     reason: '',
     urlTestGroup: null,
     fallbackGroup: null,
+    fallbackGroups: [],
+    masterGroup: null,
     proxyCount: 0,
     groups: []
   };
@@ -321,17 +330,36 @@ function injectAutoSelectGroups(config, options, autoSelectInfos) {
     tolerance: options.tolerance
   };
 
+  // 解析用户填写的 fallback YAML；配置保存时已校验，这里容错处理
+  const customFallback = options.addFallback && options.fallbackYaml && options.fallbackYaml.trim()
+    ? parseFallbackYaml(options.fallbackYaml)
+    : { ok: false, proxies: [], providers: {}, groups: [] };
+  const hasCustomFallback = customFallback.ok && customFallback.groups.length > 0;
+
+  // 把用户 YAML 里的节点/provider 合并进配置（深拷贝，避免污染配置对象）
+  if (hasCustomFallback) {
+    if (customFallback.proxies.length > 0) {
+      if (!Array.isArray(config.proxies)) config.proxies = [];
+      config.proxies.push(...JSON.parse(JSON.stringify(customFallback.proxies)));
+    }
+    if (Object.keys(customFallback.providers).length > 0) {
+      const existingProviders = config['proxy-providers'] && typeof config['proxy-providers'] === 'object'
+        ? config['proxy-providers']
+        : {};
+      config['proxy-providers'] = {
+        ...existingProviders,
+        ...JSON.parse(JSON.stringify(customFallback.providers))
+      };
+    }
+  }
+
   const proxyNames = Array.isArray(config.proxies)
     ? config.proxies.map(p => p && p.name).filter(n => typeof n === 'string' && n)
     : [];
   const candidates = collectCandidateProxies(groups, proxyNames);
-  if (candidates.length === 0) {
-    result.reason = '未找到可作为自动切换候选的节点，跳过注入';
-    return result;
-  }
 
   const newAutoGroups = [];
-  if (options.addUrlTest) {
+  if (options.addUrlTest && candidates.length > 0) {
     const urlTestName = uniqueName(`${prefix}${AUTO_URL_TEST_GROUP}`, existingNames);
     newAutoGroups.push({
       name: urlTestName,
@@ -343,31 +371,71 @@ function injectAutoSelectGroups(config, options, autoSelectInfos) {
   }
 
   if (options.addFallback) {
-    const fallbackName = uniqueName(`${prefix}${AUTO_FALLBACK_GROUP}`, existingNames);
-    newAutoGroups.push({
-      name: fallbackName,
-      type: 'fallback',
-      proxies: [...candidates],
-      ...healthOptions
-    });
-    result.fallbackGroup = fallbackName;
+    if (hasCustomFallback) {
+      // 用户自定义 fallback 组：原样注入（含 name/type/proxies/use/health 参数）
+      customFallback.groups.forEach(g => {
+        const name = `${prefix}${g.name}`;
+        if (existingNames.has(name)) {
+          result.reason = `fallback 组名与现有组冲突: ${g.name}`;
+          return;
+        }
+        existingNames.add(name);
+        const group = JSON.parse(JSON.stringify(g));
+        // 若配置了前缀，组本身改名；use/proxies 里的引用是节点名或 provider 名，不受影响
+        if (prefix) group.name = name;
+        newAutoGroups.push(group);
+        result.fallbackGroup = result.fallbackGroup || group.name;
+        result.fallbackGroups.push(group.name);
+      });
+    } else if (candidates.length > 0) {
+      // 未填 YAML：沿用旧行为，用订阅节点自动生成
+      const fallbackName = uniqueName(`${prefix}${AUTO_FALLBACK_GROUP}`, existingNames);
+      newAutoGroups.push({
+        name: fallbackName,
+        type: 'fallback',
+        proxies: [...candidates],
+        ...healthOptions
+      });
+      result.fallbackGroup = fallbackName;
+      result.fallbackGroups.push(fallbackName);
+    }
   }
 
-  if (!result.urlTestGroup && !result.fallbackGroup) {
-    result.reason = 'url-test 与 fallback 均未启用，跳过注入';
+  if (!result.urlTestGroup && result.fallbackGroups.length === 0) {
+    result.reason = result.reason || 'url-test 与 fallback 均不可用，跳过注入';
     return result;
   }
 
-  // 给「实质包含真实节点」的 select 组在最前面插入快捷入口（自动选择 → 故障转移）
-  // 纯 DIRECT 别名组（直连/直接连接/故障直连等）不插入——那里插自动选择没有意义。
-  // 纯嵌套组（如「🔰国外流量」只含「🚀 节点选择」）若最终指向真实节点则插入。
-  // 自动组本身只引用真实节点，不会成环。
-  const shortcuts = [result.urlTestGroup, result.fallbackGroup].filter(Boolean);
+  // 总开关：select 组，成员 = url-test + fallback + 直连。
+  // 用户只需在总开关切一次「直连」，所有引用它的业务组立即全部直连，且不触发测速。
+  // 之所以不能直接把 DIRECT 塞进 url-test/fallback：那类组会按 interval 自动测速，
+  // 手动选择会被内核周期性地重新选走，做不到「选了直连就停」。
+  if (options.addMasterSwitch) {
+    const masterName = uniqueName(`${prefix}${AUTO_MASTER_GROUP}`, existingNames);
+    const masterMembers = [
+      ...[result.urlTestGroup, ...result.fallbackGroups].filter(Boolean),
+      MASTER_DIRECT_OPTION
+    ];
+    // 用 unshift 让总开关排在 url-test/fallback 之前（列表最上方）
+    newAutoGroups.unshift({
+      name: masterName,
+      type: 'select',
+      proxies: masterMembers
+    });
+    result.masterGroup = masterName;
+  }
+
+  // 给「实质包含真实节点」的 select 组在最前面插入快捷入口。
+  // 若启用了总开关，业务组只指向总开关一个（在总开关里统一切换）；
+  // 未启用时维持旧行为：分别插入 url-test 和 fallback 两个入口。
+  const shortcuts = options.addMasterSwitch
+    ? (result.masterGroup ? [result.masterGroup] : [])
+    : [result.urlTestGroup, ...result.fallbackGroups].filter(Boolean);
   const groupByName = new Map(groups.filter(g => g && g.name).map(g => [g.name, g]));
   const realNodeNames = proxyNames.length > 0 ? new Set(proxyNames) : null;
   groups.forEach(group => {
     if (!groupHasRealProxy(group, groupByName, realNodeNames)) return;
-    shortcuts.forEach(name => {
+    [result.urlTestGroup, ...result.fallbackGroups, result.masterGroup].filter(Boolean).forEach(name => {
       const idx = group.proxies.indexOf(name);
       if (idx !== -1) group.proxies.splice(idx, 1);
     });
@@ -375,13 +443,13 @@ function injectAutoSelectGroups(config, options, autoSelectInfos) {
   });
 
   // 自动组放到列表最前面；后续 WireGuard 组注入时也用 unshift，
-  // 最终顺序为：WireGuard 组 → 自动选择 → 故障转移 → 订阅原有组
+  // 最终顺序为：WireGuard 组 → 手动选择(总开关) → 自动选择 → 故障转移 → 订阅原有组
   groups.unshift(...newAutoGroups);
 
   config['proxy-groups'] = groups;
   result.injected = true;
   result.proxyCount = candidates.length;
-  result.groups = [result.urlTestGroup, result.fallbackGroup].filter(Boolean);
+  result.groups = [result.urlTestGroup, ...result.fallbackGroups, result.masterGroup].filter(Boolean);
   return result;
 }
 
@@ -540,26 +608,32 @@ function appendWireGuardConfig(config, wgProxy, groupName, rules) {
 }
 
 /**
+ * 确保「🚀 直连」别名组常显（不依赖 WireGuard），并放到 proxy-groups 最后。
+ * 总开关引用同名，故无论是否启用 WG 都能解析。
+ */
+function ensureDirectAliasGroup(config) {
+  if (!config) return config;
+  if (!Array.isArray(config['proxy-groups'])) config['proxy-groups'] = [];
+  const groups = config['proxy-groups'];
+  const idx = groups.findIndex(g => g && g.name === DIRECT_LABEL);
+  const group = { name: DIRECT_LABEL, type: 'select', proxies: ['DIRECT'] };
+  if (idx !== -1) {
+    groups.splice(idx, 1);
+  }
+  groups.push(group);
+  return config;
+}
+
+/**
  * 追加多组 WireGuard：每组一个代理节点 + 一个 select 代理组；规则共用 prependRules
  * @param {object[]} items - { wgProxy, groupName, includeDirect }
  */
 function appendMultipleWireGuardProfiles(config, items, prependRules) {
   const newConfig = JSON.parse(JSON.stringify(config));
-  const DIRECT_LABEL = '直连';
 
   if (!newConfig.proxies) newConfig.proxies = [];
   if (!newConfig['proxy-groups']) newConfig['proxy-groups'] = [];
   if (!newConfig.rules) newConfig.rules = [];
-
-  // 用中文“直连”展示，但底层仍通过 DIRECT 实现
-  const directAliasGroupExists = newConfig['proxy-groups'].some(g => g && g.name === DIRECT_LABEL);
-  if (!directAliasGroupExists) {
-    newConfig['proxy-groups'].push({
-      name: DIRECT_LABEL,
-      type: 'select',
-      proxies: ['DIRECT']
-    });
-  }
 
   for (const item of items) {
     const { wgProxy, groupName, includeDirect } = item;
@@ -607,8 +681,10 @@ module.exports = {
   buildDirectFallback,
   appendWireGuardConfig,
   appendMultipleWireGuardProfiles,
+  ensureDirectAliasGroup,
   detectAutoSelectGroups,
   injectAutoSelectGroups,
-  normalizeAutoSelectOptions
+  normalizeAutoSelectOptions,
+  DIRECT_LABEL
 };
 

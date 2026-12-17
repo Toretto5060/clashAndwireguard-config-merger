@@ -152,6 +152,29 @@
             min-height: 36px;
         }
 
+        .auto-select-settings textarea {
+            width: 100%;
+            font-family: 'Courier New', monospace;
+            font-size: 12px;
+            resize: vertical;
+        }
+
+        .help-question {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            border: 1px solid #2c7a2c;
+            background: #e8f5e8;
+            color: #2c7a2c;
+            font-size: 12px;
+            font-weight: 700;
+            cursor: pointer;
+            vertical-align: middle;
+        }
+
         input[type="text"],
         input[type="number"],
         textarea,
@@ -910,6 +933,7 @@
                                     <label><input type="checkbox" id="autoSelectEnabled"> 启用自动切换</label>
                                     <label><input type="checkbox" id="autoSelectAddUrlTest"> 注入 url-test（最低延迟）</label>
                                     <label><input type="checkbox" id="autoSelectAddFallback"> 注入 fallback（故障转移）</label>
+                                    <label><input type="checkbox" id="autoSelectAddMaster"> 注入总开关（一处切换直连/自动）</label>
                                     <label><input type="checkbox" id="autoSelectSkipIfExists"> 订阅已自带自动选择时跳过</label>
                                 </div>
                                 <div class="field-row">
@@ -925,13 +949,19 @@
                                         <label for="autoSelectTolerance">延迟容差（毫秒）</label>
                                         <input type="number" id="autoSelectTolerance" min="0" step="10" value="150">
                                     </div>
-                                    <div>
-                                        <label for="autoSelectGroupPrefix">组名前缀（可选）</label>
-                                        <input type="text" id="autoSelectGroupPrefix" placeholder="留空即可">
+                                </div>
+                                <div class="field-row fallback-yaml-row">
+                                    <div style="flex: 1 1 100%;">
+                                        <label for="autoSelectFallbackYaml">
+                                            故障转移组配置（YAML，可选）
+                                            <button type="button" class="help-question" onclick="openFallbackYamlHelp()" title="查看配置示例">?</button>
+                                        </label>
+                                        <textarea id="autoSelectFallbackYaml" rows="8" placeholder="留空则自动用订阅节点生成 fallback；填写后按 YAML 定义注入（支持 proxies / proxy-providers / proxy-groups）" spellcheck="false"></textarea>
+                                        <div class="help-text">仅在勾选「注入 fallback」时生效。可写固定节点、另一个订阅（proxy-provider）或两者混合；点击右侧 ? 查看完整示例。</div>
                                     </div>
                                 </div>
                             </div>
-                            <div class="help-text">拉取订阅后检测是否已有 url-test / automatic / fallback / load-balance；没有则自动添加，并加入各节点选择组供手动切换。客户端需使用支持这些组类型的 Clash/Mihomo 内核。</div>
+                            <div class="help-text">拉取订阅后检测是否已有 url-test / automatic / fallback / load-balance；没有则自动添加。开启「总开关」后，各分组统一指向 🚀 手动选择，在其中选「直连」即可一处切直连、所有分组跟随，且不触发节点测速；选回自动选择/故障转移即恢复自动。客户端需使用支持这些组类型的 Clash/Mihomo 内核。</div>
                         </div>
 
                         <!-- WireGuard 配置（单组模式） -->
@@ -1242,11 +1272,12 @@
                 document.getElementById('autoSelectEnabled').checked = as.enabled !== false;
                 document.getElementById('autoSelectAddUrlTest').checked = as.addUrlTest !== false;
                 document.getElementById('autoSelectAddFallback').checked = as.addFallback !== false;
+                document.getElementById('autoSelectAddMaster').checked = as.addMasterSwitch !== false;
                 document.getElementById('autoSelectSkipIfExists').checked = as.skipIfSubscriptionHasAutoSelect !== false;
                 document.getElementById('autoSelectTestUrl').value = as.testUrl || 'https://www.gstatic.com/generate_204';
                 document.getElementById('autoSelectInterval').value = as.interval || 300;
                 document.getElementById('autoSelectTolerance').value = as.tolerance || 150;
-                document.getElementById('autoSelectGroupPrefix').value = as.groupPrefix || '';
+                document.getElementById('autoSelectFallbackYaml').value = as.fallbackYaml || '';
 
                 if (showMessage) {
                     showToast('配置加载成功', 'success');
@@ -1343,11 +1374,12 @@
                     enabled: document.getElementById('autoSelectEnabled').checked,
                     addUrlTest: document.getElementById('autoSelectAddUrlTest').checked,
                     addFallback: document.getElementById('autoSelectAddFallback').checked,
+                    addMasterSwitch: document.getElementById('autoSelectAddMaster').checked,
                     skipIfSubscriptionHasAutoSelect: document.getElementById('autoSelectSkipIfExists').checked,
                     testUrl: document.getElementById('autoSelectTestUrl').value.trim() || 'https://www.gstatic.com/generate_204',
                     interval: Math.max(60, numOr('autoSelectInterval', 300)),
                     tolerance: numOr('autoSelectTolerance', 150),
-                    groupPrefix: document.getElementById('autoSelectGroupPrefix').value.trim()
+                    fallbackYaml: document.getElementById('autoSelectFallbackYaml').value
                 }
             };
 
@@ -2022,6 +2054,26 @@
             if (backdrop) backdrop.style.display = 'none';
         }
 
+        function openFallbackYamlHelp() {
+            const modal = document.getElementById('fallbackYamlModal');
+            if (modal) modal.style.display = 'flex';
+        }
+
+        function closeFallbackYamlHelp() {
+            const modal = document.getElementById('fallbackYamlModal');
+            if (modal) modal.style.display = 'none';
+        }
+
+        function copyFallbackYamlExample() {
+            const example = document.getElementById('fallbackYamlExample');
+            const input = document.getElementById('autoSelectFallbackYaml');
+            if (example && input) {
+                input.value = example.textContent.trim();
+                showToast('示例已填入编辑框，请按实际情况修改', 'success');
+                closeFallbackYamlHelp();
+            }
+        }
+
         async function revealSubscriptionUrl(tokenStr) {
             const resp = await fetch('/api/tokens/' + encodeURIComponent(tokenStr) + '/url', {
                 headers: getAuthHeaders()
@@ -2215,6 +2267,56 @@
             <div class="custom-rule-modal-actions">
                 <button type="button" class="btn btn-secondary" onclick="closeCustomRulesModal()">取消</button>
                 <button type="button" class="btn btn-primary" id="customRuleSaveBtn" disabled>保存</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="fallbackYamlModal" class="script-modal-backdrop" onclick="if(event.target===this) closeFallbackYamlHelp()">
+        <div class="script-modal" style="max-width: 760px;">
+            <div class="script-modal-header">
+                <span>故障转移组 YAML 配置示例</span>
+                <button type="button" onclick="closeFallbackYamlHelp()">×</button>
+            </div>
+            <div class="script-modal-body" style="padding: 14px;">
+                <div class="help-text" style="margin-bottom: 10px;">
+                    三段均可按需选用；<code>proxy-groups</code> 必需。可写固定节点、另一个订阅（proxy-provider）或两者混合。点击「复制示例」填入编辑框后可再修改。
+                </div>
+                <pre id="fallbackYamlExample"># 1. 固定节点：节点不在订阅里时，在这里给出完整节点定义
+proxies:
+  - name: 备用-香港
+    type: ss
+    server: backup.example.com
+    port: 443
+    cipher: aes-256-gcm
+    password: xxx
+
+# 2. 另一个订阅：用 Clash 原生 proxy-provider
+proxy-providers:
+  backup:
+    type: http
+    url: https://example.com/你的订阅
+    path: ./proxy_providers/backup.yaml
+    interval: 3600
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+
+# 3. fallback 组本身：proxies（固定节点）和 use（provider）二选一或都有
+proxy-groups:
+  - name: ♻️ 故障转移
+    type: fallback
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 150
+    proxies:
+      - 备用-香港
+    use:
+      - backup</pre>
+                <div class="custom-rule-modal-actions">
+                    <button type="button" class="btn btn-secondary" onclick="closeFallbackYamlHelp()">关闭</button>
+                    <button type="button" class="btn btn-primary" onclick="copyFallbackYamlExample()">复制示例到编辑框</button>
+                </div>
             </div>
         </div>
     </div>

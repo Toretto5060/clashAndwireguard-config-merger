@@ -7,6 +7,7 @@ const { loadAllWireGuardConfigs, convertToClashProxy } = require('./wireguard-pa
 const {
   fetchAndMergeConfigs,
   appendMultipleWireGuardProfiles,
+  ensureDirectAliasGroup,
   createEmptyConfig
 } = require('./config-merger');
 const { readStaleRemoteCache, writeRemoteCacheSuccess } = require('./remote-subscription-cache');
@@ -989,6 +990,9 @@ app.get('/config/:configName/:token', async (req, res) => {
       }
     }
     
+    // 「🚀 直连」别名组常显（不依赖 WireGuard），固定放在组列表最后
+    finalConfig = ensureDirectAliasGroup(finalConfig);
+
     // 重新排序配置，确保基础配置在前
     finalConfig = reorderConfigKeys(finalConfig);
     
