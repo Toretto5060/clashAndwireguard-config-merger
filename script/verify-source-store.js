@@ -1,0 +1,120 @@
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+// 用临时文件隔离，避免污染真实订阅源缓存
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'n1-src-store-'));
+process.env.SOURCE_SUB_STORE_FILE = path.join(tmp, 'store.json');
+
+// 先 mock axios，让 fetchConfig 不发真实请求
+const axios = require('axios');
+const realGet = axios.get;
+let mockMode = 'ok';
+axios.get = async (url) => {
+  if (mockMode === 'fail') throw new Error('mock network failure');
+  const yaml = 'proxies:\n  - name: hk1\n    type: ss\n    server: x\n    port: 443\n    cipher: aes-256-gcm\n    password: p\n';
+  if (mockMode === 'empty') return { data: 'proxies: []\n', headers: {} };
+  return { data: yaml, headers: { 'subscription-userinfo': 'upload=1; download=2; total=10; expire=1893456000' } };
+};
+
+const store = require('../source-subscription-store');
+const { normalizeConfigUrlItem, validateConfig } = require('../config-manager');
+const { mergeConfigs, injectAutoSelectGroups, normalizeAutoSelectOptions, buildDirectFallback } = require('../config-merger');
+
+function run() {
+  assert.strictEqual(normalizeConfigUrlItem('https://x').updateInterval, 'daily');
+  assert.strictEqual(normalizeConfigUrlItem({ url: 'https://x', enabled: true, updateInterval: 'weekly' }).updateInterval, 'weekly');
+  assert.strictEqual(normalizeConfigUrlItem({ url: 'https://x', enabled: true, updateInterval: 'bad' }).updateInterval, 'daily');
+  const valid = validateConfig({
+    configUrls: [{ url: 'https://x', enabled: true, updateInterval: '3days' }],
+    prependRules: [],
+    wgProfiles: [{ wgGroupName: 'Home', wgMtu: 1340, wgDns: ['8.8.8.8'] }]
+  });
+  assert.strictEqual(valid.valid, true, JSON.stringify(valid.errors));
+  const invalid = validateConfig({
+    configUrls: [{ url: 'https://x', enabled: true, updateInterval: 'bad' }],
+    prependRules: [],
+    wgProfiles: [{ wgGroupName: 'Home', wgMtu: 1340, wgDns: ['8.8.8.8'] }]
+  });
+  assert.strictEqual(invalid.valid, false);
+
+  assert.strictEqual(store.getSnapshot('https://a').hasData, false, '未刷新时无数据');
+  assert.strictEqual(store.isDue('https://a', 'daily'), true, '从未成功过应到期');
+
+  return store.refreshOne('https://a').then(snap => {
+    assert.strictEqual(snap.ok, true);
+    assert.strictEqual(snap.proxyCount, 1);
+    assert.strictEqual(snap.hasData, true);
+    assert.ok(snap.updatedAt > 0);
+    assert.strictEqual(store.isDue('https://a', 'daily'), false, '刚成功不应到期(daily)');
+    assert.strictEqual(store.isDue('https://a', 'weekly'), false);
+    const oldUpdatedAt = snap.updatedAt;
+
+    // 失败后保留旧数据与旧时间（兜底），状态变失败
+    mockMode = 'fail';
+    return store.refreshOne('https://a').then(failed => {
+      assert.strictEqual(failed.ok, false);
+      assert.strictEqual(failed.hasData, true, '失败应保留上次成功数据');
+      assert.strictEqual(failed.updatedAt, oldUpdatedAt, '失败不更新时间');
+      assert.ok(failed.error.includes('失败'));
+
+      // 空内容也算失败
+      mockMode = 'empty';
+      return store.refreshOne('https://a').then(empty => {
+        assert.strictEqual(empty.ok, false);
+        assert.ok(empty.error.includes('空'), empty.error);
+        assert.strictEqual(empty.hasData, true, '空内容也应保留旧数据');
+
+        // 从缓存合并：模拟 /config 的路径（订阅源通常自带 select 组）
+        const s = store.getSnapshot('https://a');
+        const cached = JSON.parse(JSON.stringify(s.config));
+        cached['proxy-groups'] = [{ name: '节点选择', type: 'select', proxies: ['hk1', 'DIRECT'] }];
+        const cfg = mergeConfigs([cached]);
+        const infos = [{ url: s.url, hasAutoSelect: false, types: [] }];
+        injectAutoSelectGroups(cfg, normalizeAutoSelectOptions({}), infos);
+        assert.strictEqual(cfg.proxies.length, 1);
+        const master = cfg['proxy-groups'].find(g => g.name === '🚀 手动选择');
+        assert.ok(master, '应注入总开关');
+        assert.deepStrictEqual(master.proxies, ['♻️ 择优选择', '🚀 直连', 'hk1']);
+        assert.strictEqual(buildDirectFallback().config.rules[0], 'MATCH,故障直连');
+
+        // 无数据源时 getSnapshot 无数据（兜底走 stale / 故障直连）
+        const none = store.getSnapshot('https://never');
+        assert.strictEqual(none.hasData, false);
+
+        // 持久化验证：清掉 require 缓存重新加载模块，模拟 Docker 重启后从文件读回
+        mockMode = 'ok';
+        return store.refreshOne('https://persist').then(() => {
+            const before = store.getStatus('https://persist');
+            assert.strictEqual(before.ok, true);
+            assert.ok(before.updatedAt > 0);
+            assert.ok(fs.existsSync(process.env.SOURCE_SUB_STORE_FILE), '状态文件应落盘');
+
+            delete require.cache[require.resolve('../source-subscription-store')];
+            const reloaded = require('../source-subscription-store');
+            const after = reloaded.getStatus('https://persist');
+            assert.strictEqual(after.ok, true, '重启后成功状态应保留');
+            assert.strictEqual(after.updatedAt, before.updatedAt, '重启后更新时间应一致');
+            assert.ok(after.hasData, '重启后数据应保留');
+
+            // 错过补偿：把更新时间改成 8 天前，重启后 daily/3days/weekly 都应判到期
+            const raw = JSON.parse(fs.readFileSync(process.env.SOURCE_SUB_STORE_FILE, 'utf-8'));
+            raw.entries[reloaded.urlKey('https://persist')].updatedAt = Date.now() - 8 * 24 * 60 * 60 * 1000;
+            fs.writeFileSync(process.env.SOURCE_SUB_STORE_FILE, JSON.stringify(raw, null, 2), 'utf-8');
+            delete require.cache[require.resolve('../source-subscription-store')];
+            const reloaded2 = require('../source-subscription-store');
+            assert.strictEqual(reloaded2.isDue('https://persist', 'daily'), true, '8 天未更新 daily 应到期');
+            assert.strictEqual(reloaded2.isDue('https://persist', '3days'), true, '8 天未更新 3days 应到期');
+            assert.strictEqual(reloaded2.isDue('https://persist', 'weekly'), true, '8 天未更新 weekly 应到期');
+            console.log('All source-store checks passed');
+        });
+      });
+    });
+  });
+}
+
+run().catch(err => { console.error(err); process.exitCode = 1; }).finally(() => {
+  axios.get = realGet;
+  fs.rmSync(tmp, { recursive: true, force: true });
+});

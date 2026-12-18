@@ -15,16 +15,19 @@ function newProfileId() {
  * @param {string|object} item
  * @returns {{url: string, enabled: boolean}}
  */
+const UPDATE_INTERVALS = ['daily', '3days', 'weekly'];
+
 function normalizeConfigUrlItem(item) {
   if (typeof item === 'string') {
-    return { url: item.trim(), enabled: true };
+    return { url: item.trim(), enabled: true, updateInterval: 'daily' };
   }
   if (item && typeof item === 'object') {
     const url = typeof item.url === 'string' ? item.url.trim() : '';
     const enabled = item.enabled === true;
-    return { url, enabled };
+    const updateInterval = UPDATE_INTERVALS.includes(item.updateInterval) ? item.updateInterval : 'daily';
+    return { url, enabled, updateInterval };
   }
-  return { url: '', enabled: false };
+  return { url: '', enabled: false, updateInterval: 'daily' };
 }
 
 function normalizeConfigUrls(arr) {
@@ -282,6 +285,9 @@ function validateConfig(config) {
       } else if (item.enabled === true) {
         enabledCount++;
       }
+      if (item.updateInterval != null && !UPDATE_INTERVALS.includes(item.updateInterval)) {
+        errors.push(`${prefix}.updateInterval 必须是 daily / 3days / weekly 之一`);
+      }
     });
     if (enabledCount > 1) {
       errors.push('订阅源只能有一个启用的（enabled 最多 1 个为 true）');
@@ -372,6 +378,7 @@ module.exports = {
   normalizeWgProfile,
   normalizeConfigUrlItem,
   normalizeConfigUrls,
+  UPDATE_INTERVALS,
   newProfileId,
   normalizeAutoSelectConfig,
   parseFallbackYaml

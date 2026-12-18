@@ -318,6 +318,39 @@
             opacity: 1;
         }
 
+        /* 订阅源状态行（启用时显示：更新时间 / 更新间隔 / 手动更新） */
+        .url-status-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 12px;
+            margin: 4px 0 0 0;
+            padding: 8px 10px;
+            background: #eef4ff;
+            border: 1px solid #d5e2fb;
+            border-radius: 6px;
+            font-size: 12px;
+            color: #444;
+        }
+        .url-card.disabled .url-status-row { display: none; }
+        .url-status-item { display: inline-flex; align-items: center; gap: 6px; line-height: 1.6; }
+        .url-status-label { color: #667; font-weight: 600; }
+        .url-status-value.ok { color: #1a7f37; font-weight: 600; }
+        .url-status-value.fail { color: #c0392b; font-weight: 600; }
+        .url-interval-radios { display: inline-flex; align-items: center; gap: 2px; }
+        .url-interval-radios label { display: inline-flex; align-items: center; margin-right: 10px; cursor: pointer; white-space: nowrap; line-height: 1.6; }
+        .url-interval-radios input { margin: 0 3px 0 0; vertical-align: middle; }
+        .btn-refresh {
+            display: inline-flex; align-items: center; justify-content: center;
+            background: #0d6efd; color: #fff; border: none; border-radius: 4px;
+            padding: 5px 12px; font-size: 12px; cursor: pointer; line-height: 1.2;
+        }
+        .btn-refresh:hover { background: #0b5ed7; }
+        .btn-refresh:disabled { background: #9bb4d8; cursor: wait; }
+        .url-card { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+        .url-card:last-child { margin-bottom: 0; }
+        .url-card.disabled { opacity: 0.55; }
+
         .dns-inputs {
             display: grid;
             grid-template-columns: 1fr 1fr;
@@ -922,7 +955,7 @@
                             <label>订阅源地址</label>
                             <div class="url-list" id="urlList"></div>
                             <button type="button" class="btn btn-add btn-small" onclick="addUrlInput()">+ 添加订阅源</button>
-                            <div class="help-text">支持多个 Clash 订阅源地址；同一时间只能 <b>启用一个</b>，全部关闭将自动启用「故障直连」兜底</div>
+                            <div class="help-text">支持多个 Clash 订阅源地址；同一时间只能 <b>启用一个</b>，全部关闭将自动启用「故障直连」兜底。启用后按「更新间隔」在北京时间凌晨 3 点自动拉取；也可随时「手动更新」。订阅由服务提供时只读本地缓存，不会实时请求上游。</div>
                         </div>
 
                         <!-- 自动选择 / 故障转移 -->
@@ -1262,7 +1295,7 @@
                 urlList.innerHTML = '';
                 (config.configUrls || []).forEach((item, idx) => {
                     const norm = normalizeUrlItem(item);
-                    addUrlInput(norm.url, idx, norm.enabled);
+                    addUrlInput(norm.url, idx, norm.enabled, norm.updateInterval, norm.status);
                 });
 
                 renderWgProfilesFromConfig(config.wgProfiles);
@@ -1320,37 +1353,40 @@
         async function saveConfig(event) {
             event.preventDefault();
 
-            const urlInputs = document.querySelectorAll('.url-item input');
-            // 若后端只返回打码值，这里保存前确保能拿到明文
-            const missing = Array.from(urlInputs).some(i => i.classList.contains('masked') && !i.dataset.realValue);
-            if (missing) {
-                await revealConfigUrlsOnce();
-                // 尽力补齐 realValue
-                Array.from(urlInputs).forEach(i => {
-                    if (!i.classList.contains('masked') || i.dataset.realValue) return;
-                    const idx = parseInt(i.dataset.urlIndex || '', 10);
-                    if (!Number.isNaN(idx) && revealedConfigUrlsCache && revealedConfigUrlsCache[idx]) {
-                        i.dataset.realValue = (revealedConfigUrlsCache[idx].url || revealedConfigUrlsCache[idx]);
-                        return;
-                    }
-                    const hit = (revealedConfigUrlsCache || []).find(u => maskUrl((u && u.url) || u) === i.value);
-                    if (hit) i.dataset.realValue = (hit.url || hit);
-                });
-            }
-
-            const rows = document.querySelectorAll('.url-item');
-            const configUrls = Array.from(rows).map((row, idx) => {
-                const input = row.querySelector('.url-input-wrapper input');
-                const sw = row.querySelector('.url-switch');
-                let value;
-                if (input.classList.contains('masked') && input.dataset.realValue) {
-                    value = input.dataset.realValue.trim();
-                } else {
-                    value = input.value.trim();
+            // 默认打码：保存前对未揭开的输入框按需补齐明文，避免把打码串当地址存下去
+            const cards = Array.from(document.querySelectorAll('.url-card'));
+            const needReveal = cards.some(card => {
+                const input = card.querySelector('.url-input-wrapper input');
+                return input && input.classList.contains('masked') && !input.dataset.realValue;
+            });
+            if (needReveal) {
+                const arr = await revealConfigUrlsOnce();
+                if (arr) {
+                    cards.forEach(card => {
+                        const input = card.querySelector('.url-input-wrapper input');
+                        if (!input || !input.classList.contains('masked') || input.dataset.realValue) return;
+                        const idx = parseInt(input.dataset.urlIndex || '', 10);
+                        if (!Number.isNaN(idx) && idx >= 0 && idx < arr.length) {
+                            input.dataset.realValue = arr[idx].url || '';
+                        } else {
+                            const hit = arr.find(u => maskUrl(u.url) === input.value);
+                            if (hit) input.dataset.realValue = hit.url || '';
+                            else if (arr.length === 1) input.dataset.realValue = arr[0].url || '';
+                        }
+                    });
                 }
+            }
+            const configUrls = cards.map(card => {
+                const input = card.querySelector('.url-input-wrapper input');
+                const sw = card.querySelector('.url-switch');
+                const checked = card.querySelector('.js-interval:checked');
+                const value = (input.classList.contains('masked') && input.dataset.realValue
+                    ? input.dataset.realValue
+                    : input.value).trim();
                 return {
                     url: value,
-                    enabled: !!(sw && sw.checked)
+                    enabled: !!(sw && sw.checked),
+                    updateInterval: checked ? checked.value : 'daily'
                 };
             }).filter(item => item.url);
 
@@ -1425,16 +1461,19 @@
         }
 
         function normalizeUrlItem(item) {
+            const intervals = ['daily', '3days', 'weekly'];
             if (typeof item === 'string') {
-                return { url: item, enabled: true };
+                return { url: item, enabled: true, updateInterval: 'daily', status: null };
             }
             if (item && typeof item === 'object') {
                 return {
                     url: typeof item.url === 'string' ? item.url : '',
-                    enabled: item.enabled === true
+                    enabled: item.enabled === true,
+                    updateInterval: intervals.indexOf(item.updateInterval) >= 0 ? item.updateInterval : 'daily',
+                    status: item.status || null
                 };
             }
-            return { url: '', enabled: true };
+            return { url: '', enabled: true, updateInterval: 'daily', status: null };
         }
 
         function applyUrlSwitchExclusion(changed) {
@@ -1443,18 +1482,66 @@
                     if (sw !== changed) {
                         sw.checked = false;
                         const row = sw.closest('.url-item');
+                        const card = sw.closest('.url-card');
                         if (row) row.classList.add('disabled');
+                        if (card) card.classList.add('disabled');
                     }
                 });
             }
             if (changed) {
                 const row = changed.closest('.url-item');
+                const card = changed.closest('.url-card');
                 if (row) row.classList.toggle('disabled', !changed.checked);
+                if (card) card.classList.toggle('disabled', !changed.checked);
             }
         }
 
-        function addUrlInput(value = '', urlIndex = null, enabled = true) {
+        function formatUpdateTime(ts) {
+            if (!ts || typeof ts !== 'number') return '未更新';
+            const d = new Date(ts);
+            return d.toLocaleString('zh-CN', { hour12: false });
+        }
+
+        function applyUrlStatus(row, status) {
+            if (!status) return;
+            const timeValue = row.querySelector('.js-status-time');
+            const proxyCount = row.querySelector('.js-status-count');
+            if (timeValue) {
+                // 成功：显示该源最后一次成功更新时间（重启 Docker 也从文件读回）
+                // 失败：显示失败原因（保留上次数据做兜底，但时间显示失败态）
+                // 从未更新：显示未更新
+                if (status.ok && status.hasData) {
+                    timeValue.textContent = formatUpdateTime(status.updatedAt);
+                    timeValue.className = 'url-status-value ok';
+                } else if (!status.ok && status.lastAttemptAt) {
+                    timeValue.textContent = '失败' + (status.error ? '（' + status.error + '）' : '');
+                    timeValue.className = 'url-status-value fail';
+                } else {
+                    timeValue.textContent = '未更新';
+                    timeValue.className = 'url-status-value';
+                }
+            }
+            if (proxyCount) {
+                proxyCount.textContent = status.proxyCount ? ` · ${status.proxyCount} 节点` : '';
+            }
+        }
+
+        function refreshUrlStatusFromServer(row, url) {
+            fetch('/api/config', { headers: getAuthHeaders() })
+                .then(r => handleAuthError(r) ? null : r.json())
+                .then(cfg => {
+                    if (!cfg) return;
+                    const items = cfg.configUrls || [];
+                    const idx = items.findIndex(x => x && x.url === url);
+                    if (idx >= 0) applyUrlStatus(row, items[idx].status);
+                })
+                .catch(() => {});
+        }
+
+        function addUrlInput(value = '', urlIndex = null, enabled = true, updateInterval = 'daily', status = null) {
             const urlList = document.getElementById('urlList');
+            const card = document.createElement('div');
+            card.className = 'url-card' + (enabled ? '' : ' disabled');
             const urlItem = document.createElement('div');
             urlItem.className = 'url-item' + (enabled ? '' : ' disabled');
 
@@ -1468,6 +1555,7 @@
             switchEl.checked = enabled;
             switchEl.addEventListener('change', function() {
                 applyUrlSwitchExclusion(switchEl);
+                card.classList.toggle('disabled', !switchEl.checked);
             });
             const switchText = document.createElement('span');
             switchText.className = 'url-switch-text';
@@ -1476,50 +1564,90 @@
             switchLabel.appendChild(switchText);
             urlItem.appendChild(switchLabel);
 
-            // 创建输入框包装器
+            // 默认打码只读；点眼睛才按需向后端取明文（真实值存 dataset.realValue）
             const inputWrapper = document.createElement('div');
             inputWrapper.className = 'url-input-wrapper';
-
             const input = document.createElement('input');
             input.type = 'text';
             input.placeholder = 'https://example.com/clash/config';
-            // 后端默认下发打码值：此处不要把 realValue 设为 value（否则点眼睛不会去拉明文）
+            input.value = value || '';
             input.dataset.realValue = '';
-            if (typeof urlIndex === 'number') {
-                input.dataset.urlIndex = String(urlIndex);
-            }
-
-            // 如果有值，初始显示为脱敏状态
             if (value) {
-                input.value = value;
                 input.classList.add('masked');
                 input.readOnly = true;
             }
-
-            // 眼睛按钮
+            if (typeof urlIndex === 'number') input.dataset.urlIndex = String(urlIndex);
             const eyeBtn = document.createElement('button');
             eyeBtn.type = 'button';
             eyeBtn.className = 'btn-eye';
             eyeBtn.innerHTML = '👁️';
             eyeBtn.title = '显示/隐藏完整地址';
             eyeBtn.onclick = () => toggleUrlVisibility(input, eyeBtn);
-
             inputWrapper.appendChild(input);
             inputWrapper.appendChild(eyeBtn);
             urlItem.appendChild(inputWrapper);
 
-            // 删除按钮
             const removeBtn = document.createElement('button');
             removeBtn.type = 'button';
             removeBtn.className = 'btn btn-danger btn-small';
             removeBtn.textContent = '删除';
             removeBtn.onclick = () => removeUrlInput(removeBtn);
-
             urlItem.appendChild(removeBtn);
-            urlList.appendChild(urlItem);
+            card.appendChild(urlItem);
+
+            // 状态行：更新时间 / 更新间隔 / 手动更新
+            const statusRow = document.createElement('div');
+            statusRow.className = 'url-status-row';
+
+            const timeItem = document.createElement('span');
+            timeItem.className = 'url-status-item';
+            timeItem.innerHTML = '<span class="url-status-label">更新时间</span><span class="url-status-value js-status-time">未更新</span><span class="js-status-count"></span>';
+            statusRow.appendChild(timeItem);
+
+            const intervalItem = document.createElement('span');
+            intervalItem.className = 'url-status-item url-interval-radios';
+            intervalItem.innerHTML = '<span class="url-status-label">更新间隔</span>' +
+                '<label><input type="radio" name="interval-' + (urlIndex == null ? 'new' : urlIndex) + '" value="daily" class="js-interval"' + (updateInterval === 'daily' ? ' checked' : '') + '>每日</label>' +
+                '<label><input type="radio" name="interval-' + (urlIndex == null ? 'new' : urlIndex) + '" value="3days" class="js-interval"' + (updateInterval === '3days' ? ' checked' : '') + '>三日</label>' +
+                '<label><input type="radio" name="interval-' + (urlIndex == null ? 'new' : urlIndex) + '" value="weekly" class="js-interval"' + (updateInterval === 'weekly' ? ' checked' : '') + '>每周</label>';
+            statusRow.appendChild(intervalItem);
+
+            const refreshBtn = document.createElement('button');
+            refreshBtn.type = 'button';
+            refreshBtn.className = 'btn-refresh';
+            refreshBtn.textContent = '手动更新';
+            refreshBtn.title = '立即请求该订阅源一次（不影响更新间隔与定时）';
+            refreshBtn.onclick = async () => {
+                const realUrl = input.dataset.realValue || input.value.trim();
+                if (!realUrl) { showToast('请先填写订阅源地址', 'error'); return; }
+                refreshBtn.disabled = true;
+                refreshBtn.textContent = '更新中...';
+                try {
+                    const resp = await fetch('/api/config/urls/refresh', {
+                        method: 'POST',
+                        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ url: realUrl })
+                    });
+                    if (handleAuthError(resp)) return;
+                    const data = await resp.json();
+                    if (!resp.ok) throw new Error(data.error || '更新失败');
+                    // 立即回显：成功=新更新时间，失败=失败原因（数据已写入本地文件，重启 Docker 不丢）
+                    applyUrlStatus(card, data.status);
+                    showToast(data.status.ok ? '订阅源更新成功' : '订阅源更新失败: ' + data.status.error, data.status.ok ? 'success' : 'error');
+                } catch (err) {
+                    showToast('手动更新失败: ' + err.message, 'error');
+                } finally {
+                    refreshBtn.disabled = false;
+                    refreshBtn.textContent = '手动更新';
+                }
+            };
+            statusRow.appendChild(refreshBtn);
+            card.appendChild(statusRow);
+            urlList.appendChild(card);
+            applyUrlStatus(card, status);
         }
 
-        // 切换URL显示/隐藏
+        // 明文按需拉取（点眼睛时取一次，缓存复用）
         let revealedConfigUrlsCache = null;
         async function revealConfigUrlsOnce() {
             if (revealedConfigUrlsCache) return revealedConfigUrlsCache;
@@ -1527,32 +1655,23 @@
             if (handleAuthError(resp)) return null;
             if (!resp.ok) return null;
             const data = await resp.json();
-            const arr = (data && data.configUrls) || [];
-            // 归一化为 [{url, enabled}] 格式
-            revealedConfigUrlsCache = arr.map(normalizeUrlItem);
+            revealedConfigUrlsCache = ((data && data.configUrls) || []).map(normalizeUrlItem);
             return revealedConfigUrlsCache;
         }
 
         async function toggleUrlVisibility(input, eyeBtn) {
             if (input.classList.contains('masked')) {
-                // 显示完整地址：如没有 realValue，则向后端按需拉取一次
+                // 显示明文：如无真实值则按需向后端拉取
                 if (!input.dataset.realValue) {
                     const arr = await revealConfigUrlsOnce();
-                    if (!arr) {
-                        showToast('获取明文订阅源失败', 'error');
-                        return;
-                    }
-                    // 优先按索引绑定（最稳定），否则尝试按打码值匹配
-                    const i = parseInt(input.dataset.urlIndex || '', 10);
-                    if (!Number.isNaN(i) && i >= 0 && i < arr.length) {
-                        input.dataset.realValue = arr[i].url || '';
+                    if (!arr) { showToast('获取明文订阅源失败', 'error'); return; }
+                    const idx = parseInt(input.dataset.urlIndex || '', 10);
+                    if (!Number.isNaN(idx) && idx >= 0 && idx < arr.length) {
+                        input.dataset.realValue = arr[idx].url || '';
                     } else {
-                        const idx = arr.findIndex(u => maskUrl(u.url) === input.value);
-                        if (idx >= 0) {
-                            input.dataset.realValue = arr[idx].url || '';
-                        } else if (arr.length === 1) {
-                            input.dataset.realValue = arr[0].url || '';
-                        }
+                        const hit = arr.find(u => maskUrl(u.url) === input.value);
+                        if (hit) input.dataset.realValue = hit.url || '';
+                        else if (arr.length === 1) input.dataset.realValue = arr[0].url || '';
                     }
                 }
                 input.value = input.dataset.realValue || input.value;
@@ -1561,7 +1680,7 @@
                 eyeBtn.innerHTML = '🙈';
                 eyeBtn.title = '隐藏地址';
             } else {
-                // 脱敏显示
+                // 隐藏：真实值存 dataset，显示打码
                 input.dataset.realValue = input.value;
                 input.value = maskUrl(input.value);
                 input.classList.add('masked');
@@ -1571,10 +1690,10 @@
             }
         }
 
-        // 删除 URL 输入框
+        // 删除 URL 输入框（连同整个卡片）
         function removeUrlInput(btn) {
-            const urlList = document.getElementById('urlList');
-            btn.parentElement.remove();
+            const card = btn.closest('.url-card');
+            if (card) card.remove();
             // 允许保留 0 个订阅源（全部禁用时由后端走「故障直连」兜底）
         }
 

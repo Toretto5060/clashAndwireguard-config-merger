@@ -5,12 +5,16 @@ const path = require('path');
 const yaml = require('js-yaml');
 const { loadAllWireGuardConfigs, convertToClashProxy } = require('./wireguard-parser');
 const {
-  fetchAndMergeConfigs,
   appendMultipleWireGuardProfiles,
   ensureDirectAliasGroup,
-  createEmptyConfig
+  createEmptyConfig,
+  mergeConfigs,
+  injectAutoSelectGroups,
+  buildDirectFallback
 } = require('./config-merger');
-const { readStaleRemoteCache, writeRemoteCacheSuccess } = require('./remote-subscription-cache');
+// 仅保留 stale 读取作为最后兜底；不再写入——源数据由 sourceStore 负责
+const { readStaleRemoteCache } = require('./remote-subscription-cache');
+const sourceStore = require('./source-subscription-store');
 const {
   loadConfig,
   saveConfig,
@@ -486,14 +490,46 @@ app.post('/api/auth/logout', (req, res) => {
 // 配置管理API - 获取配置
 app.get('/api/config', requireAuth, (req, res) => {
   const configUrls = Array.isArray(appConfig.configUrls) ? appConfig.configUrls : [];
+  const statuses = sourceStore.getAllStatus(configUrls);
   res.json({
     ...appConfig,
-    // 不返回明文订阅源地址：默认只下发打码后的
-    configUrls: configUrls.map(item => ({
+    // 默认下发打码地址（点眼睛才按需取明文）；附更新状态与更新间隔供列表显示。
+    configUrls: configUrls.map((item, i) => ({
       url: maskUrlForUi((item && item.url) || ''),
-      enabled: !!(item && item.enabled === true)
+      enabled: !!(item && item.enabled === true),
+      updateInterval: (item && item.updateInterval) || 'daily',
+      status: statuses[i] || null
     }))
   });
+});
+
+// 手动立即刷新单个订阅源（不改变更新间隔；成功与否都刷新该源状态）
+app.post('/api/config/urls/refresh', requireAuth, async (req, res) => {
+  const url = req.body && typeof req.body.url === 'string' ? req.body.url.trim() : '';
+  if (!url) {
+    return res.status(400).json({ error: '缺少 url' });
+  }
+  const known = (Array.isArray(appConfig.configUrls) ? appConfig.configUrls : [])
+    .some(item => item && item.url === url);
+  if (!known) {
+    return res.status(400).json({ error: '该订阅源不在当前配置中' });
+  }
+  try {
+    const snap = await sourceStore.refreshOne(url);
+    res.json({
+      success: true,
+      status: {
+        ok: snap.ok,
+        error: snap.error,
+        updatedAt: snap.updatedAt,
+        lastAttemptAt: snap.lastAttemptAt,
+        proxyCount: snap.proxyCount,
+        hasData: snap.hasData
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // 获取订阅源明文（仅在点“眼睛”时按需拉取）
@@ -851,22 +887,14 @@ app.get('/config/:configName/:token', async (req, res) => {
     
     console.log(`\n✓ 订阅请求 [${token}]: ${configName}`);
 
+    // 订阅端点只读本地源缓存，不再实时请求上游订阅源。
+    // 定时（凌晨3点）与手动刷新负责更新 sourceStore。
     const lastAttemptAt = Date.now();
+    const enabledItems = (Array.isArray(appConfig.configUrls) ? appConfig.configUrls : [])
+      .filter(item => item && item.enabled === true && item.url);
+    const snapshots = enabledItems.map(item => sourceStore.getSnapshot(item.url));
+    const usable = snapshots.filter(s => s && s.hasData);
 
-    let fetchPack;
-    try {
-      fetchPack = await fetchAndMergeConfigs(appConfig.configUrls, appConfig.autoSelect);
-    } catch (err) {
-      console.error('拉取远程订阅异常:', err.message);
-      fetchPack = {
-        config: createEmptyConfig(),
-        subscriptionInfo: null,
-        allSubscriptionInfos: [],
-        remoteFetchOk: false
-      };
-    }
-
-    const remoteFetchOk = fetchPack.remoteFetchOk === true;
     let baseConfig;
     let subscriptionInfo;
     let allSubscriptionInfos;
@@ -874,25 +902,46 @@ app.get('/config/:configName/:token', async (req, res) => {
     let autoSelectInjection;
     let usedStaleRemote = false;
     let subscriptionDataUpdatedAt = null;
+    let remoteFetchOk = false;
 
-    if (remoteFetchOk) {
-      baseConfig = fetchPack.config;
-      subscriptionInfo = fetchPack.subscriptionInfo;
-      allSubscriptionInfos = fetchPack.allSubscriptionInfos;
-      allAutoSelectInfos = fetchPack.allAutoSelectInfos;
-      autoSelectInjection = fetchPack.autoSelectInjection;
-      subscriptionDataUpdatedAt = lastAttemptAt;
-      // 仅缓存「远程订阅合并」结果，切勿改为 finalConfig：否则下次会从已含 WG/规则的底稿再注入，导致重复叠加
-      writeRemoteCacheSuccess(appConfig.configUrls, {
-        config: baseConfig,
-        allSubscriptionInfos,
-        allAutoSelectInfos,
-        autoSelectInjection,
-        subscriptionInfo,
-        dataUpdatedAt: subscriptionDataUpdatedAt
-      });
+    if (enabledItems.length === 0) {
+      // 无启用源：故障直连兜底（与原 fetchAndMergeConfigs 行为一致）
+      const fallback = buildDirectFallback();
+      baseConfig = fallback.config;
+      subscriptionInfo = null;
+      allSubscriptionInfos = [];
+      allAutoSelectInfos = [];
+      autoSelectInjection = null;
+    } else if (usable.length > 0) {
+      // 从已缓存的源数据合并 + 注入自动组；此处不再发起任何 HTTP 请求
+      try {
+        const configs = usable.map(s => s.config);
+        baseConfig = mergeConfigs(configs);
+        allAutoSelectInfos = usable.map(s => ({
+          url: s.url,
+          hasAutoSelect: !!(s.autoSelect && s.autoSelect.hasAutoSelect),
+          types: Array.isArray(s.autoSelect && s.autoSelect.types) ? s.autoSelect.types : []
+        }));
+        autoSelectInjection = injectAutoSelectGroups(baseConfig, appConfig.autoSelect, allAutoSelectInfos);
+        const info = usable.find(s => s.subscriptionInfo);
+        subscriptionInfo = info ? info.subscriptionInfo : null;
+        allSubscriptionInfos = usable.filter(s => s.subscriptionInfo).map(s => ({
+          ...s.subscriptionInfo,
+          url: s.url
+        }));
+        subscriptionDataUpdatedAt = usable.reduce((max, s) => Math.max(max, s.updatedAt || 0), 0) || null;
+        remoteFetchOk = true;
+      } catch (err) {
+        console.error('合并本地订阅源缓存异常:', err.message);
+        const fallback = buildDirectFallback();
+        baseConfig = fallback.config;
+        subscriptionInfo = null;
+        allSubscriptionInfos = [];
+        allAutoSelectInfos = [];
+        autoSelectInjection = null;
+      }
     } else {
-      // stale.config 与成功拉取时写入的 baseConfig 同源；每次请求会在 appendMultipleWireGuardProfiles / baseConfigWithOptionalPrependRules 内深拷贝后再注入，不会越请求越叠
+      // 启用了源但都无可用数据：先尝试旧的整体 stale cache，再退回故障直连
       const stale = readStaleRemoteCache(appConfig.configUrls);
       if (stale) {
         baseConfig = stale.config;
@@ -902,12 +951,14 @@ app.get('/config/:configName/:token', async (req, res) => {
         autoSelectInjection = stale.autoSelectInjection;
         subscriptionDataUpdatedAt = stale.dataUpdatedAt;
         usedStaleRemote = true;
-        console.log('⚠️ 远程订阅全部拉取失败，使用上次成功缓存的合并结果');
+        console.log('⚠️ 本地订阅源缓存无数据，使用上次成功拉取的整体合并结果');
       } else {
-        baseConfig = fetchPack.config;
-        subscriptionInfo = fetchPack.subscriptionInfo;
-        allSubscriptionInfos = fetchPack.allSubscriptionInfos;
-        subscriptionDataUpdatedAt = null;
+        const fallback = buildDirectFallback();
+        baseConfig = fallback.config;
+        subscriptionInfo = null;
+        allSubscriptionInfos = [];
+        allAutoSelectInfos = [];
+        autoSelectInjection = null;
       }
     }
 
@@ -1066,6 +1117,60 @@ app.get('/', (req, res) => {
   // 默认返回HTML配置页面
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
+
+// 凌晨 3 点（北京时间）自动刷新订阅源：每 10 分钟检查一次，同一天只跑一次。
+// 每个源是否到期由 sourceStore.isDue() 按 updateInterval（daily/3days/weekly）与上次成功时间判断。
+let lastAutoRefreshDay = null;
+function beijingDateParts(now) {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false
+  });
+  const parts = {};
+  fmt.formatToParts(now).forEach(p => { parts[p.type] = p.value; });
+  return parts;
+}
+async function maybeAutoRefresh() {
+  const now = new Date();
+  const p = beijingDateParts(now);
+  const day = `${p.year}-${p.month}-${p.day}`;
+  const hour = parseInt(p.hour, 10);
+  if (hour !== 3) return;
+  if (lastAutoRefreshDay === day) return;
+  lastAutoRefreshDay = day;
+  const enabled = (Array.isArray(appConfig.configUrls) ? appConfig.configUrls : [])
+    .filter(item => item && item.enabled === true && item.url);
+  if (enabled.length === 0) return;
+  console.log(`[定时更新] 北京时间 ${day} 03:00，检查 ${enabled.length} 个订阅源的更新间隔...`);
+  try {
+    const results = await sourceStore.refreshDueSources(enabled);
+    console.log(`[定时更新] 完成，实际刷新 ${results.length} 个源`);
+  } catch (err) {
+    console.error('[定时更新] 异常:', err.message);
+  }
+}
+// 启动补偿：服务一启动就检查所有启用源，到期/超期的立即拉一次，
+// 弥补容器在凌晨 3 点窗口停机而错过的更新（不依赖当前是不是 3 点）。
+async function catchUpOnStartup() {
+  const enabled = (Array.isArray(appConfig.configUrls) ? appConfig.configUrls : [])
+    .filter(item => item && item.enabled === true && item.url);
+  if (enabled.length === 0) return;
+  const due = enabled.filter(item => sourceStore.isDue(item.url, item.updateInterval));
+  if (due.length === 0) {
+    console.log('[启动补偿] 所有启用源均未到更新间隔，无需补偿');
+    return;
+  }
+  console.log(`[启动补偿] ${due.length}/${enabled.length} 个源已到/超更新间隔，立即更新...`);
+  try {
+    const results = await sourceStore.refreshDueSources(due);
+    console.log(`[启动补偿] 完成，实际更新 ${results.length} 个源`);
+  } catch (err) {
+    console.error('[启动补偿] 异常:', err.message);
+  }
+}
+
+setInterval(maybeAutoRefresh, 10 * 60 * 1000);
+setTimeout(catchUpOnStartup, 2000); // 启动 2 秒后做一次补偿（覆盖错过 3 点窗口的情况）
 
 // 启动服务器
 app.listen(PORT, '0.0.0.0', () => {
