@@ -19,7 +19,7 @@ function runChecks() {
     [{ url: 'x', hasAutoSelect: false, types: [] }]
   );
   assert.strictEqual(autoInjected.injected, true);
-  assert.ok(autoInjected.groups.includes('♻️ 自动选择'));
+  assert.ok(autoInjected.groups.includes('♻️ 择优选择'));
   assert.ok(!autoInjected.groups.includes('♻️ 故障转移'), 'fallback 默认关闭');
   assert.ok(autoInjected.groups.includes('🚀 手动选择'), '默认应注入总开关');
 
@@ -73,19 +73,19 @@ function runChecks() {
   assert.strictEqual(none.injected, false);
   assert.strictEqual(noneCfg['proxy-groups'].length, 1);
 
-  // 默认：总开关成员仅 url-test + 直连（fallback 默认关）
+  // 默认：总开关成员 = url-test + 直连 + 订阅真实节点（fallback 默认关）
   const cfg = baseConfig();
   cm.injectAutoSelectGroups(cfg, options, [{ url: 'x', hasAutoSelect: false, types: [] }]);
   const selectGroup = cfg['proxy-groups'].find(g => g.name === '节点选择');
   assert.deepStrictEqual(selectGroup.proxies.slice(0, 1), ['🚀 手动选择']);
-  assert.ok(!selectGroup.proxies.includes('♻️ 自动选择'), '总开关模式下业务组不应直接含 url-test');
+  assert.ok(!selectGroup.proxies.includes('♻️ 择优选择'), '总开关模式下业务组不应直接含 url-test');
   const master = cfg['proxy-groups'].find(g => g.name === '🚀 手动选择');
   assert.strictEqual(master.type, 'select');
-  assert.deepStrictEqual(master.proxies, ['♻️ 自动选择', '🚀 直连']);
+  assert.deepStrictEqual(master.proxies, ['♻️ 择优选择', '🚀 直连', 'n1', 'n2']);
   assert.strictEqual(cfg['proxy-groups'].filter(g => g.type === 'url-test').length, 1);
   assert.strictEqual(cfg['proxy-groups'].filter(g => g.type === 'fallback').length, 0);
 
-  // 显式开启 fallback 时，总开关成员含三个
+  // 显式开启 fallback 时，总开关成员 = url-test + fallback + 直连 + 订阅节点
   const withFallbackCfg = baseConfig();
   cm.injectAutoSelectGroups(
     withFallbackCfg,
@@ -93,7 +93,7 @@ function runChecks() {
     [{ url: 'x', hasAutoSelect: false, types: [] }]
   );
   const masterWithFallback = withFallbackCfg['proxy-groups'].find(g => g.name === '🚀 手动选择');
-  assert.deepStrictEqual(masterWithFallback.proxies, ['♻️ 自动选择', '♻️ 故障转移', '🚀 直连']);
+  assert.deepStrictEqual(masterWithFallback.proxies, ['♻️ 择优选择', '♻️ 故障转移', '🚀 直连', 'n1', 'n2']);
 
   // 关闭总开关时退回旧行为：业务组直接插 url-test（fallback 默认关，只插一个）
   const noMasterCfg = baseConfig();
@@ -103,7 +103,7 @@ function runChecks() {
     [{ url: 'x', hasAutoSelect: false, types: [] }]
   );
   const noMasterSelect = noMasterCfg['proxy-groups'].find(g => g.name === '节点选择');
-  assert.deepStrictEqual(noMasterSelect.proxies.slice(0, 1), ['♻️ 自动选择']);
+  assert.deepStrictEqual(noMasterSelect.proxies.slice(0, 1), ['♻️ 择优选择']);
 
   const testUrlCfg = baseConfig();
   cm.injectAutoSelectGroups(
@@ -128,7 +128,7 @@ function runChecks() {
   cm.injectAutoSelectGroups(nestedCfg, options, [{ url: 'x', hasAutoSelect: false, types: [] }]);
   assert.deepStrictEqual(
     nestedCfg['proxy-groups'].map(g => g.name).slice(0, 3),
-    ['🚀 手动选择', '♻️ 自动选择', '🔰国外流量'],
+    ['🚀 手动选择', '♻️ 择优选择', '🔰国外流量'],
     '总开关必须在 url-test 之前，且都在订阅组前面'
   );
   const nestedAuto = nestedCfg['proxy-groups'].find(g => g.type === 'url-test');
@@ -162,7 +162,7 @@ function runChecks() {
   assert.deepStrictEqual(nodeGroup.proxies.slice(0, 1), ['🚀 手动选择']);
 
   // 回归：注入后不得存在任何组引用环（只对不含总开关的自动组做严格检查——
-  // 总开关是 select 引用 url-test/fallback/直连，属于设计上的单向引用，不是环）
+  // 总开关是 select 引用 url-test/fallback/直连/订阅节点，订阅节点不是组名，属于设计上的单向引用，不是环）
   const byName = new Map(nestedCfg['proxy-groups'].map(g => [g.name, g]));
   const visiting = new Set();
   const visited = new Set();
@@ -191,7 +191,7 @@ function runChecks() {
   );
   assert.deepStrictEqual(
     wgCfg['proxy-groups'].map(g => g.name).slice(0, 3),
-    ['🏠 Home', '🚀 手动选择', '♻️ 自动选择'],
+    ['🏠 Home', '🚀 手动选择', '♻️ 择优选择'],
     'WireGuard 组应在自动组之前'
   );
 
@@ -261,7 +261,7 @@ proxy-groups:
   );
   assert.strictEqual(customResult.injected, true);
   assert.ok(customResult.groups.includes('♻️ 故障转移'));
-  assert.ok(customResult.groups.includes('♻️ 自动选择'), '自定义 fallback 不影响 url-test 注入');
+  assert.ok(customResult.groups.includes('♻️ 择优选择'), '自定义 fallback 不影响 url-test 注入');
   // 自定义节点与 provider 必须合并进配置
   assert.ok(customCfg.proxies.some(p => p.name === '备用-香港'));
   assert.ok(customCfg['proxy-providers'] && customCfg['proxy-providers'].backup);
@@ -271,6 +271,8 @@ proxy-groups:
   assert.strictEqual(customFallbackGroup.interval, 300);
   const customMaster = customCfg['proxy-groups'].find(g => g.name === '🚀 手动选择');
   assert.ok(customMaster.proxies.includes('♻️ 故障转移'));
+  assert.ok(customMaster.proxies.includes('n1') && customMaster.proxies.includes('n2'),
+    '自定义 fallback 场景下总开关仍应包含订阅节点');
 
   // 回归：直连别名组常显、带小火箭、放最后；总开关引用同名
   const directAliasCfg = { 'proxy-groups': [{ name: '节点选择', type: 'select', proxies: ['hk1'] }] };

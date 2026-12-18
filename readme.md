@@ -9,7 +9,8 @@
 ## 功能特性
 
 - 合并远程 Clash 订阅（支持多个订阅源）
-- 自动检测订阅是否包含 `url-test` / `automatic` / `fallback` / `load-balance`；缺少时自动生成 `♻️ 自动选择`（最低延迟）和 `♻️ 故障转移` 组，实现节点不通/质量差时自动切换
+- 自动检测订阅是否包含 `url-test` / `automatic` / `fallback` / `load-balance`；缺少时自动生成 `♻️ 择优选择`（最低延迟）和 `♻️ 故障转移` 组，实现节点不通/质量差时自动切换
+- 注入 `🚀 手动选择` 总开关，成员依次为「择优选择 → 故障转移（若启用）→ 直连 → 订阅节点」，可一处切直连或手动选具体节点
 - 将 `conf/` 下 WireGuard `.conf` 自动转换为 Clash `wireguard` 节点
 - Web 登录保护 + Token 订阅管理
 - 通过宿主机脚本新增/删除 WireGuard 客户端

@@ -7,7 +7,7 @@ const AUTO_SELECT_GROUP_TYPES = ['url-test', 'fallback', 'load-balance', 'automa
 const AUTO_TEST_URL = 'https://www.gstatic.com/generate_204';
 const AUTO_TEST_INTERVAL = 300;
 const AUTO_TEST_TOLERANCE = 150;
-const AUTO_URL_TEST_GROUP = '♻️ 自动选择';
+const AUTO_URL_TEST_GROUP = '♻️ 择优选择';
 const AUTO_FALLBACK_GROUP = '♻️ 故障转移';
 const AUTO_MASTER_GROUP = '🚀 手动选择';
 // 「直连」别名组常显（不依赖 WireGuard），带小火箭图标；总开关内引用同名
@@ -406,15 +406,18 @@ function injectAutoSelectGroups(config, options, autoSelectInfos) {
     return result;
   }
 
-  // 总开关：select 组，成员 = url-test + fallback + 直连。
+  // 总开关：select 组，成员 = url-test + fallback + 直连 + 订阅真实节点。
   // 用户只需在总开关切一次「直连」，所有引用它的业务组立即全部直连，且不触发测速。
   // 之所以不能直接把 DIRECT 塞进 url-test/fallback：那类组会按 interval 自动测速，
   // 手动选择会被内核周期性地重新选走，做不到「选了直连就停」。
+  // 订阅节点来自 candidates（已排除代理组名/直连别名，均为 config.proxies 里的真实节点），
+  // 追加在直连之后，方便在总开关里直接手选某个节点；不会与 url-test/fallback 形成引用环。
   if (options.addMasterSwitch) {
     const masterName = uniqueName(`${prefix}${AUTO_MASTER_GROUP}`, existingNames);
     const masterMembers = [
       ...[result.urlTestGroup, ...result.fallbackGroups].filter(Boolean),
-      MASTER_DIRECT_OPTION
+      MASTER_DIRECT_OPTION,
+      ...candidates.filter(n => n !== MASTER_DIRECT_OPTION)
     ];
     // 用 unshift 让总开关排在 url-test/fallback 之前（列表最上方）
     newAutoGroups.unshift({
@@ -443,7 +446,7 @@ function injectAutoSelectGroups(config, options, autoSelectInfos) {
   });
 
   // 自动组放到列表最前面；后续 WireGuard 组注入时也用 unshift，
-  // 最终顺序为：WireGuard 组 → 手动选择(总开关) → 自动选择 → 故障转移 → 订阅原有组
+  // 最终顺序为：WireGuard 组 → 手动选择(总开关) → 择优选择 → 故障转移 → 订阅原有组
   groups.unshift(...newAutoGroups);
 
   config['proxy-groups'] = groups;

@@ -927,7 +927,7 @@
 
                         <!-- 自动选择 / 故障转移 -->
                         <div class="form-group">
-                            <label>节点自动选择 / 故障转移</label>
+                            <label>节点择优选择 / 故障转移</label>
                             <div class="auto-select-settings">
                                 <div class="toggle-row">
                                     <label><input type="checkbox" id="autoSelectEnabled"> 启用自动切换</label>
@@ -961,7 +961,7 @@
                                     </div>
                                 </div>
                             </div>
-                            <div class="help-text">拉取订阅后检测是否已有 url-test / automatic / fallback / load-balance；没有则自动添加。开启「总开关」后，各分组统一指向 🚀 手动选择，在其中选「直连」即可一处切直连、所有分组跟随，且不触发节点测速；选回自动选择/故障转移即恢复自动。客户端需使用支持这些组类型的 Clash/Mihomo 内核。</div>
+                            <div class="help-text">拉取订阅后检测是否已有 url-test / automatic / fallback / load-balance；没有则自动添加。开启「总开关」后，各分组统一指向 🚀 手动选择，总开关成员依次为「择优选择 → 故障转移（若启用）→ 直连 → 订阅节点」：选「直连」即可一处切直连、所有分组跟随且不触发测速；选「择优选择」按最低延迟自动选路；也可直接手动选某个订阅节点。客户端需使用支持这些组类型的 Clash/Mihomo 内核。</div>
                         </div>
 
                         <!-- WireGuard 配置（单组模式） -->
