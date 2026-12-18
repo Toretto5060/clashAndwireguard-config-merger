@@ -45,6 +45,8 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const CONF_DIR = process.env.CONF_DIR || path.join(__dirname, 'conf');
 const SCRIPT_DIR = process.env.SCRIPT_DIR || path.join(__dirname, 'script');
+// 无 WireGuard 配置时的默认订阅槽位名：让「生成订阅」不依赖 WG 配置文件存在
+const DEFAULT_CONFIG_NAME = 'default';
 
 function validateWgClientName(name) {
   return typeof name === 'string' && /^[a-zA-Z0-9._-]+$/.test(name) && name.length >= 1 && name.length <= 64;
@@ -342,21 +344,12 @@ function loadConfigs() {
   console.log('配置列表:', Object.keys(wireguardConfigs).join(', '));
   console.log('========================================\n');
   
-  // 检查并失效不存在配置的订阅token
+  // 不再因 configName 不在 WG 配置列表就自动失效 token：
+  // 订阅现在可独立于 WG 存在（无 WG 时只生成订阅源配置），保留这些 token。
   const availableConfigs = Object.keys(wireguardConfigs);
-  const allTokens = getAllTokens();
-  let revokedCount = 0;
-  
-  allTokens.forEach(token => {
-    if (!availableConfigs.includes(token.configName)) {
-      console.log(`⚠️ 配置 "${token.configName}" 不存在，自动失效token: ${token.token}`);
-      revokeToken(token.token);
-      revokedCount++;
-    }
-  });
-  
-  if (revokedCount > 0) {
-    console.log(`✓ 已自动失效 ${revokedCount} 个无效订阅\n`);
+  const missingWgTokens = getAllTokens().filter(token => !availableConfigs.includes(token.configName));
+  if (missingWgTokens.length > 0) {
+    console.log(`ℹ️ ${missingWgTokens.length} 个订阅的槽位无对应 WG 配置（将只生成订阅源配置，不注入 WireGuard）`);
   }
 }
 
@@ -587,6 +580,10 @@ app.get('/health', (req, res) => {
     available_configs: Object.keys(wireguardConfigs),
     configs: Object.keys(wireguardConfigs), // 保留旧字段以兼容
     configCount: Object.keys(wireguardConfigs).length,
+    // 生成订阅用的槽位：无 WG 配置时给一个默认槽位，让「只生成订阅」也能走下去
+    subscription_slots: Object.keys(wireguardConfigs).length > 0
+      ? Object.keys(wireguardConfigs)
+      : [DEFAULT_CONFIG_NAME],
     configUrls: (appConfig.configUrls || []).map(item => ({
       url: (item && item.url) || '',
       enabled: !!(item && item.enabled === true)
@@ -646,11 +643,8 @@ app.post('/api/tokens', requireAuth, (req, res) => {
       return res.status(400).json({ error: '配置名称不能为空' });
     }
     
-    // 检查配置是否存在
-    if (!wireguardConfigs[configName]) {
-      return res.status(404).json({ error: '配置不存在' });
-    }
-    
+    // 不再要求 configName 必须对应真实 WireGuard 配置：
+    // 无 WG 时允许用默认槽位（如 default）生成「只含订阅源」的配置
     const tokenObj = createToken(configName);
     
     if (!tokenObj) {
@@ -871,23 +865,9 @@ app.get('/config/:configName/:token', async (req, res) => {
       return res.type('text/yaml').send(comment + yamlConfig);
     }
     
-    // 检查配置文件是否存在
-    if (!wireguardConfigs[configName]) {
-      console.log(`⚠️ 配置文件不存在 [${configName}]，返回空配置模板`);
-      
-      const emptyConfig = generateEmptyConfigTemplate();
-      const yamlConfig = yaml.dump(emptyConfig, {
-        lineWidth: -1,
-        noRefs: true,
-        sortKeys: false
-      });
-      
-      const comment = `# ⚠️ 配置文件不存在: ${configName}\n# 请确认配置文件是否已正确放置在 conf 目录\n\n`;
-      
-      return res.type('text/yaml').send(comment + yamlConfig);
-    }
-    
-    console.log(`\n✓ 订阅请求 [${token}]: ${configName}`);
+    // 无 WG 配置文件不再提前返回空模板：继续走主流程，
+    // 后面 wg 为 undefined 时走 baseConfigWithOptionalPrependRules()，只生成订阅源配置。
+    console.log(`\n✓ 订阅请求 [${token}]: ${configName}${wireguardConfigs[configName] ? '' : '（无 WG 配置，仅生成订阅）'}`);
 
     // 订阅端点只读本地源缓存，不再实时请求上游订阅源。
     // 定时（凌晨3点）与手动刷新负责更新 sourceStore。
@@ -966,8 +946,10 @@ app.get('/config/:configName/:token', async (req, res) => {
 
     const useRules = tokenObj.useRules !== false;
     const useWireGuard = tokenObj.useWireGuard !== false;
-    // 「全局路由」开关仅控制全局规则；自定义路由始终按客户端设置生效
-    const globalRules = useRules ? (appConfig.prependRules || []) : [];
+    // 全局路由规则引用 WG 代理组（如 🏠 Home），只在有 WG 配置时才注入；
+    // 无 WG 时即使 useRules 勾选也跳过，避免引用不存在的组导致内核报错。
+    const hasWgConfig = !!wireguardConfigs[configName];
+    const globalRules = useRules && hasWgConfig ? (appConfig.prependRules || []) : [];
     const customRules = Array.isArray(tokenObj.customRules)
       ? tokenObj.customRules.map(s => String(s).trim()).filter(Boolean)
       : [];

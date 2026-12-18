@@ -1747,7 +1747,10 @@
                 const select = document.getElementById('configSelect');
                 
                 select.innerHTML = '<option value="">请选择...</option>';
-                data.available_configs.forEach(config => {
+                const slots = Array.isArray(data.subscription_slots) && data.subscription_slots.length
+                    ? data.subscription_slots
+                    : (data.available_configs || []);
+                slots.forEach(config => {
                     const option = document.createElement('option');
                     option.value = config;
                     option.textContent = config;
@@ -2033,13 +2036,18 @@
                     const hasCustom = customRules.length > 0;
                     const dis = isActive ? '' : 'disabled';
                     const lblClass = isActive ? '' : 'token-flag-disabled';
+                    // WG 勾选只有在该槽位存在真实 WireGuard 客户端（peer）时才允许；
+                    // 无 WG / 无对应 conf 时该订阅只能生成订阅源配置，WG 始终不可勾选
+                    const hasWgPeer = Array.isArray(availableConfigsList) && availableConfigsList.includes(token.configName);
+                    const wgDis = dis || !hasWgPeer ? 'disabled' : '';
+                    const wgLblClass = hasWgPeer ? lblClass : 'token-flag-disabled';
                     
                     return `
                     <div class="subscription-item${itemClass}" data-sub-token="${escapeHtml(token.token)}">
                         <div class="subscription-header">
                             <span class="subscription-name">📁 ${escapeHtml(token.configName)}</span>
                             <div class="subscription-flags">
-                                <label class="${lblClass}"><input type="checkbox" class="token-opt-wg" data-token="${escapeHtml(token.token)}" ${useWireGuard ? 'checked' : ''} ${dis}> WireGuard</label>
+                                <label class="${wgLblClass}" title="${hasWgPeer ? '该订阅有对应 WireGuard 客户端' : '该订阅无对应 WireGuard 客户端，WG 不可用'}"><input type="checkbox" class="token-opt-wg" data-token="${escapeHtml(token.token)}" ${useWireGuard && hasWgPeer ? 'checked' : ''} ${wgDis}> WireGuard</label>
                                 <label class="${lblClass}"><input type="checkbox" class="token-opt-rules" data-token="${escapeHtml(token.token)}" ${useRules ? 'checked' : ''} ${dis}> 全局路由</label>
                                 <button type="button" class="btn-inline btn-custom-rules" data-token="${escapeHtml(token.token)}" ${isActive ? '' : 'disabled'}>
                                     自定义路由${hasCustom ? '<span class="custom-rule-dot" title="已设置自定义路由"></span>' : ''}

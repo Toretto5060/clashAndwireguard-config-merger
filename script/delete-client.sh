@@ -12,14 +12,14 @@ if [ -z "$NAME" ]; then
 fi
 
 if [ ! -f "$PEERS_FILE" ]; then
-  echo "❌ peers.list 文件不存在: $PEERS_FILE"
-  exit 1
+  echo "⏭️ peers.list 不存在（$PEERS_FILE），无 WireGuard 客户端可删，跳过。"
+  exit 0
 fi
 
 LINE=$(awk -v n="$NAME" '$2==n {print; exit}' "$PEERS_FILE")
 if [ -z "$LINE" ]; then
-  echo "❌ 未找到客户端: $NAME"
-  exit 1
+  echo "⏭️ 未在 peers.list 中找到客户端: $NAME，跳过（可能该客户端是在无 WG 时生成的）。"
+  exit 0
 fi
 
 PUB=$(echo "$LINE" | awk '{print $3}')

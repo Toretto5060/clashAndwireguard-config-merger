@@ -24,6 +24,20 @@ if [ -f "$CLIENT_CONF" ]; then
     exit 0
 fi
 
+# --- 无 WireGuard 环境降级：不报错退出，给出明确提示后跳过生成 ---
+# 条件：wg 命令不可用，或 WG_SERVER 为空/仍是占位符，且没有 WG_PUBLIC_KEY
+WG_SERVER_CLEAN=$(echo "$WG_SERVER" | tr -d ' \n\r\t')
+if ! command -v wg >/dev/null 2>&1 && [ -z "$WG_PUBLIC_KEY" ]; then
+    echo "⏭️ 未检测到 WireGuard（wg 命令不可用且未设置 WG_PUBLIC_KEY），跳过新增客户端。"
+    echo "   订阅生成不受影响；如需 WireGuard，请安装 wireguard-tools 或设置 WG_PUBLIC_KEY 后重新新增客户端。"
+    exit 0
+fi
+if [ -z "$WG_SERVER_CLEAN" ] || [ "$WG_SERVER_CLEAN" = "xxx.xxx.xxx:333333" ]; then
+    echo "⏭️ WG_SERVER 未配置（为空或仍是占位符），跳过新增客户端。"
+    echo "   请设置 WG_SERVER=<ip:port> 后重新新增客户端；订阅生成不受影响。"
+    exit 0
+fi
+
 # 获取服务器公钥：优先环境变量（适合 Docker 等无 wg 接口场景）
 if [ -n "$WG_PUBLIC_KEY" ]; then
     SERVER_PUBKEY=$(echo "$WG_PUBLIC_KEY" | tr -d ' \n\r\t')
@@ -31,9 +45,9 @@ else
     SERVER_PUBKEY=$(wg show "$WG_INTERFACE" public-key 2>/dev/null)
 fi
 if [ -z "$SERVER_PUBKEY" ]; then
-    echo "❌ 无法获取服务器公钥。"
-    echo "   请在环境中设置 WG_PUBLIC_KEY=<路由器 wg 接口的 public-key>，或在已启动 wg 的接口上运行本脚本。"
-    exit 1
+    echo "⏭️ 无法获取服务器公钥（wg 接口未启动或未设置 WG_PUBLIC_KEY），跳过新增客户端。"
+    echo "   订阅生成不受影响；配置好公钥后重新新增客户端。"
+    exit 0
 fi
 
 # 遍历 peers.list 已占用 IP 的最后一段数字

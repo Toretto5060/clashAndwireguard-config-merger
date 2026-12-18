@@ -80,10 +80,10 @@ function createToken(configName) {
     createdAt: Date.now(), // 使用时间戳而不是ISO字符串
     lastUsed: null,
     usageCount: 0,
-    /** 是否合并左侧「路由规则」；缺省为 true（兼容旧数据） */
-    useRules: true,
-    /** 是否注入 WireGuard 节点与左侧代理组；缺省为 true */
-    useWireGuard: true,
+    /** 是否合并左侧「路由规则」；新建默认不勾选（旧 token 无此字段时仍按 true 兼容） */
+    useRules: false,
+    /** 是否注入 WireGuard 节点与左侧代理组；新建默认不勾选（旧 token 无此字段时仍按 true 兼容） */
+    useWireGuard: false,
     /** 仅对当前客户端生效的自定义路由规则（每行一条） */
     customRules: [],
     /** 自定义路由规则插入位置：before=加在全局路由规则上方，after=加在全局路由规则下方 */
