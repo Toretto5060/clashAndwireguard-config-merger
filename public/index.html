@@ -963,11 +963,8 @@
                             <label>节点择优选择 / 故障转移</label>
                             <div class="auto-select-settings">
                                 <div class="toggle-row">
-                                    <label><input type="checkbox" id="autoSelectEnabled"> 启用自动切换</label>
-                                    <label><input type="checkbox" id="autoSelectAddUrlTest"> 注入 url-test（最低延迟）</label>
+                                    <label><input type="checkbox" id="autoSelectAddUrlTest"> 注入 url-test（最低延迟，即启用择优自动切换）</label>
                                     <label><input type="checkbox" id="autoSelectAddFallback"> 注入 fallback（故障转移）</label>
-                                    <label><input type="checkbox" id="autoSelectAddMaster"> 注入总开关（一处切换直连/自动）</label>
-                                    <label><input type="checkbox" id="autoSelectSkipIfExists"> 订阅已自带自动选择时跳过</label>
                                 </div>
                                 <div class="field-row">
                                     <div>
@@ -994,7 +991,7 @@
                                     </div>
                                 </div>
                             </div>
-                            <div class="help-text">拉取订阅后检测是否已有 url-test / automatic / fallback / load-balance；没有则自动添加。开启「总开关」后，各分组统一指向 🚀 手动选择，总开关成员依次为「择优选择 → 故障转移（若启用）→ 直连 → 订阅节点」：选「直连」即可一处切直连、所有分组跟随且不触发测速；选「择优选择」按最低延迟自动选路；也可直接手动选某个订阅节点。客户端需使用支持这些组类型的 Clash/Mihomo 内核。</div>
+                            <div class="help-text">勾选「注入 url-test」或「注入 fallback」任一即启用自动切换；两者都不勾选才整体不启用。订阅已自带自动选择组时会自动跳过注入，总开关 🚀 手动选择始终注入。总开关成员依次为「择优选择（若启用）→ 故障转移（若启用）→ 直连 → 订阅节点」：选「直连」即可一处切直连、所有分组跟随且不触发测速；选「择优选择」按最低延迟自动选路；也可直接手动选某个订阅节点。客户端需使用支持这些组类型的 Clash/Mihomo 内核。</div>
                         </div>
 
                         <!-- WireGuard 配置（单组模式） -->
@@ -1302,11 +1299,9 @@
                 document.getElementById('prependRules').value = (config.prependRules || []).join('\n');
 
                 const as = config.autoSelect || {};
-                document.getElementById('autoSelectEnabled').checked = as.enabled !== false;
+                // enabled / addMasterSwitch / skipIfSubscriptionHasAutoSelect 固定为 true，界面不再显示
                 document.getElementById('autoSelectAddUrlTest').checked = as.addUrlTest !== false;
-                document.getElementById('autoSelectAddFallback').checked = as.addFallback !== false;
-                document.getElementById('autoSelectAddMaster').checked = as.addMasterSwitch !== false;
-                document.getElementById('autoSelectSkipIfExists').checked = as.skipIfSubscriptionHasAutoSelect !== false;
+                document.getElementById('autoSelectAddFallback').checked = as.addFallback === true;
                 document.getElementById('autoSelectTestUrl').value = as.testUrl || 'https://www.gstatic.com/generate_204';
                 document.getElementById('autoSelectInterval').value = as.interval || 300;
                 document.getElementById('autoSelectTolerance').value = as.tolerance || 150;
@@ -1407,11 +1402,13 @@
                 wgProfiles,
                 prependRules,
                 autoSelect: {
-                    enabled: document.getElementById('autoSelectEnabled').checked,
+                    // enabled = 注入 url-test 或 fallback 任一为真；两者都 false 才不启用自动切换
+                    enabled: document.getElementById('autoSelectAddUrlTest').checked ||
+                             document.getElementById('autoSelectAddFallback').checked,
                     addUrlTest: document.getElementById('autoSelectAddUrlTest').checked,
                     addFallback: document.getElementById('autoSelectAddFallback').checked,
-                    addMasterSwitch: document.getElementById('autoSelectAddMaster').checked,
-                    skipIfSubscriptionHasAutoSelect: document.getElementById('autoSelectSkipIfExists').checked,
+                    addMasterSwitch: true,
+                    skipIfSubscriptionHasAutoSelect: true,
                     testUrl: document.getElementById('autoSelectTestUrl').value.trim() || 'https://www.gstatic.com/generate_204',
                     interval: Math.max(60, numOr('autoSelectInterval', 300)),
                     tolerance: numOr('autoSelectTolerance', 150),
@@ -1514,7 +1511,14 @@
                     timeValue.textContent = formatUpdateTime(status.updatedAt);
                     timeValue.className = 'url-status-value ok';
                 } else if (!status.ok && status.lastAttemptAt) {
-                    timeValue.textContent = '失败' + (status.error ? '（' + status.error + '）' : '');
+                    // 失败态：若有重试计划，显示「重试中 x/4」；4 次用尽则显示「已停止重试」
+                    let retryTag = '';
+                    if (status.nextRetryAt && status.retryCount > 0) {
+                        retryTag = ` · 重试中 ${status.retryCount}/3`;
+                    } else if (status.retryCount >= 3) {
+                        retryTag = ' · 已停止重试';
+                    }
+                    timeValue.textContent = '失败' + (status.error ? '（' + status.error + '）' : '') + retryTag;
                     timeValue.className = 'url-status-value fail';
                 } else {
                     timeValue.textContent = '未更新';

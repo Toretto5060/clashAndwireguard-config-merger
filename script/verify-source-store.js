@@ -107,14 +107,62 @@ function run() {
             assert.strictEqual(reloaded2.isDue('https://persist', 'daily'), true, '8 天未更新 daily 应到期');
             assert.strictEqual(reloaded2.isDue('https://persist', '3days'), true, '8 天未更新 3days 应到期');
             assert.strictEqual(reloaded2.isDue('https://persist', 'weekly'), true, '8 天未更新 weekly 应到期');
-            console.log('All source-store checks passed');
         });
       });
     });
   });
 }
 
-run().catch(err => { console.error(err); process.exitCode = 1; }).finally(() => {
-  axios.get = realGet;
-  fs.rmSync(tmp, { recursive: true, force: true });
-});
+// 失败重试机制：首次失败算重试 1，每 5 分钟一次共 3 次（请求 1 次 + 重试 3 次），成功清零，3 次后停止等下个更新间隔
+async function verifyRetry() {
+  const st = require('../source-subscription-store');
+  const url = 'https://retry-source';
+  mockMode = 'fail';
+
+  // 首次失败：retryCount=1，nextRetryAt 约 5 分钟后
+  let s = await st.refreshOne(url);
+  assert.strictEqual(s.ok, false);
+  assert.strictEqual(s.retryCount, 1, '首次失败 retryCount 应为 1');
+  assert.ok(s.nextRetryAt && s.nextRetryAt > Date.now(), '首次失败应安排 5 分钟后重试');
+  assert.strictEqual(st.isRetryDue(url), false, '未到时间不应重试');
+
+  // 模拟时间流逝：把 nextRetryAt 改成过去，依次执行 3 次重试
+  // 首次失败算重试 1，总共「请求 1 次 + 重试 3 次」= 4 次拉取；retryCount 到 3 停止
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const raw = JSON.parse(fs.readFileSync(process.env.SOURCE_SUB_STORE_FILE, 'utf-8'));
+    raw.entries[st.urlKey(url)].nextRetryAt = Date.now() - 1;
+    fs.writeFileSync(process.env.SOURCE_SUB_STORE_FILE, JSON.stringify(raw, null, 2), 'utf-8');
+    assert.strictEqual(st.isRetryDue(url), true, `第 ${attempt} 次重试应到期`);
+    s = await st.refreshOne(url, { isRetry: true });
+    if (attempt < 3) {
+      assert.strictEqual(s.retryCount, attempt + 1, `retryCount 应为 ${attempt + 1}`);
+      assert.ok(s.nextRetryAt, `第 ${attempt} 次重试失败后仍应安排下次重试`);
+    } else {
+      // 第 3 次重试执行失败：retryCount 已是 3，不再安排
+      assert.strictEqual(s.retryCount, 3, '3 次重试后 retryCount 应为 3');
+      assert.strictEqual(s.nextRetryAt, null, '第 3 次重试失败后应停止（nextRetryAt=null）');
+      assert.strictEqual(st.isRetryDue(url), false, '停止后不应再重试');
+    }
+  }
+
+  // 新周期（非重试）失败应清零计数重新开始
+  s = await st.refreshOne(url);
+  assert.strictEqual(s.retryCount, 1, '新一轮触发失败应从 1 重新计数');
+
+  // 成功后清零
+  mockMode = 'ok';
+  s = await st.refreshOne(url);
+  assert.strictEqual(s.ok, true);
+  assert.strictEqual(s.retryCount, 0, '成功后重试计数清零');
+  assert.strictEqual(s.nextRetryAt, null, '成功后无下次重试');
+
+  console.log('All source-store checks passed');
+}
+
+run()
+  .then(verifyRetry)
+  .catch(err => { console.error(err); process.exitCode = 1; })
+  .finally(() => {
+    axios.get = realGet;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });

@@ -523,6 +523,8 @@ app.post('/api/config/urls/refresh', requireAuth, async (req, res) => {
         error: snap.error,
         updatedAt: snap.updatedAt,
         lastAttemptAt: snap.lastAttemptAt,
+        retryCount: snap.retryCount,
+        nextRetryAt: snap.nextRetryAt,
         proxyCount: snap.proxyCount,
         hasData: snap.hasData
       }
@@ -1169,7 +1171,21 @@ async function catchUpOnStartup() {
   }
 }
 
+// 失败重试检查：每 5 分钟看一次有没有到期的失败重试（首次失败算重试 1，共 3 次，成功清零、3 次后停止等下个更新间隔）
+async function checkFailedRetries() {
+  const enabled = (Array.isArray(appConfig.configUrls) ? appConfig.configUrls : [])
+    .filter(item => item && item.enabled === true && item.url);
+  if (enabled.length === 0) return;
+  try {
+    const results = await sourceStore.refreshRetryDueSources(enabled);
+    if (results.length > 0) console.log(`[失败重试] 本轮执行 ${results.length} 次重试`);
+  } catch (err) {
+    console.error('[失败重试] 异常:', err.message);
+  }
+}
+
 setInterval(maybeAutoRefresh, 10 * 60 * 1000);
+setInterval(checkFailedRetries, sourceStore.RETRY_INTERVAL_MS);
 setTimeout(catchUpOnStartup, 2000); // 启动 2 秒后做一次补偿（覆盖错过 3 点窗口的情况）
 
 // 启动服务器
