@@ -46,6 +46,7 @@ function emptyEntry(url) {
     ok: false,
     error: '尚未更新',
     updatedAt: null,
+    lastScheduledAt: null,
     lastAttemptAt: null,
     retryCount: 0,
     nextRetryAt: null,
@@ -65,6 +66,7 @@ function getEntry(url) {
     ok: e.ok === true,
     error: typeof e.error === 'string' ? e.error : '',
     updatedAt: typeof e.updatedAt === 'number' ? e.updatedAt : null,
+    lastScheduledAt: typeof e.lastScheduledAt === 'number' ? e.lastScheduledAt : null,
     lastAttemptAt: typeof e.lastAttemptAt === 'number' ? e.lastAttemptAt : null,
     retryCount: Number.isFinite(e.retryCount) ? e.retryCount : 0,
     nextRetryAt: typeof e.nextRetryAt === 'number' ? e.nextRetryAt : null,
@@ -133,13 +135,14 @@ const inflight = new Map();
 /**
  * 立即拉取一个源。成功才覆盖数据与 updatedAt；失败/空只改状态、保留旧数据。
  * @param {string} url
- * @param {object} [opts] - { isRetry: boolean } 是否为失败后的定时重试
+ * @param {object} [opts] - { isRetry: boolean } 是否失败重试；{ scheduledAt: number } 定时/补偿触发时推进调度基准
  * @returns {Promise<object>} getSnapshot(url) 的结果
  */
 async function refreshOne(url, opts = {}) {
   const key = urlKey(url);
   if (inflight.has(key)) return inflight.get(key);
   const isRetry = opts.isRetry === true;
+  const scheduledAt = typeof opts.scheduledAt === 'number' ? opts.scheduledAt : null;
 
   const task = (async () => {
     const data = loadRaw();
@@ -152,6 +155,8 @@ async function refreshOne(url, opts = {}) {
       ok: false,
       error: '',
       updatedAt: typeof prev.updatedAt === 'number' ? prev.updatedAt : null,
+      // 仅定时/补偿触发才推进调度基准；手动更新与失败重试都不动它
+      lastScheduledAt: scheduledAt != null ? scheduledAt : (typeof prev.lastScheduledAt === 'number' ? prev.lastScheduledAt : null),
       lastAttemptAt: Date.now(),
       retryCount,
       nextRetryAt: null,
@@ -222,26 +227,34 @@ async function refreshOne(url, opts = {}) {
 
 const INTERVAL_DAYS = { daily: 1, '3days': 3, weekly: 7 };
 
+/** 北京时间日期序号（按自然日计算，不受 5 点窗口 10 分钟抖动影响） */
+function beijingDayNumber(ts) {
+  return Math.floor((ts + 8 * 60 * 60 * 1000) / (24 * 60 * 60 * 1000));
+}
+
 /**
- * 判断某个源是否到了自动更新时间。
- * 规则：到期按「上次成功更新时间」+ 间隔天数；失败后不因失败状态而停止（上次成功时间不变，仍会重试）。
- * 具体触发时刻由 index.js 的定时器控制（凌晨 3 点）。
+ * 判断某个源在 5 点窗口按所选间隔是否该拉。
+ * 规则：按「上次定时调度日」+ 间隔天数（daily=1 / 3days=3 / weekly=7，按北京时间自然日），
+ * 与 updatedAt（上次成功/手动更新时间）完全解耦——手动更新不会顺延或拦截定时节奏。
+ * 从未调度过的源首次 5 点必拉；到点只要间隔到了就必拉，不看上次成功时间。
+ * 具体触发时刻由 index.js 的定时器控制（凌晨 5 点，AUTO_REFRESH_HOUR）。
  */
 function isDue(url, updateInterval, now = Date.now()) {
   const e = getEntry(url);
-  if (!e.updatedAt) return true; // 从未成功过，首次调度即拉取
+  if (!e.lastScheduledAt) return true; // 从未定时调度过，首次 5 点必拉
   const days = INTERVAL_DAYS[updateInterval] || 1;
-  return now - e.updatedAt >= days * 24 * 60 * 60 * 1000;
+  return beijingDayNumber(now) - beijingDayNumber(e.lastScheduledAt) >= days;
 }
 
-/** 定时批量刷新所有 enabled 源（串行，避免对上游瞬时并发） */
+/** 到点批量刷新所有 enabled 且按间隔到期的源（串行，避免对上游瞬时并发） */
 async function refreshDueSources(items) {
+  const now = Date.now();
   const results = [];
   for (const item of (Array.isArray(items) ? items : [])) {
     const url = (item && item.url) || '';
     if (!url || item.enabled !== true) continue;
-    if (!isDue(url, item.updateInterval)) continue;
-    results.push(await refreshOne(url));
+    if (!isDue(url, item.updateInterval, now)) continue;
+    results.push(await refreshOne(url, { scheduledAt: now }));
   }
   return results;
 }

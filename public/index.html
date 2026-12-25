@@ -95,7 +95,6 @@
         .form-group label {
             display: block;
             font-weight: 600;
-            margin-bottom: 8px;
             color: #333;
             font-size: 14px;
         }
@@ -334,12 +333,13 @@
         }
         .url-card.disabled .url-status-row { display: none; }
         .url-status-item { display: inline-flex; align-items: center; gap: 6px; line-height: 1.6; }
-        .url-status-label { color: #667; font-weight: 600; }
+        .url-status-label { display: inline-flex; align-items: center; color: #667; font-weight: 600; white-space: nowrap; }
         .url-status-value.ok { color: #1a7f37; font-weight: 600; }
         .url-status-value.fail { color: #c0392b; font-weight: 600; }
         .url-interval-radios { display: inline-flex; align-items: center; gap: 2px; }
         .url-interval-radios label { display: inline-flex; align-items: center; margin-right: 10px; cursor: pointer; white-space: nowrap; line-height: 1.6; }
         .url-interval-radios input { margin: 0 3px 0 0; vertical-align: middle; }
+        .url-interval-radios label:last-child { margin-right: 0; }
         .btn-refresh {
             display: inline-flex; align-items: center; justify-content: center;
             background: #0d6efd; color: #fff; border: none; border-radius: 4px;
@@ -955,7 +955,7 @@
                             <label>订阅源地址</label>
                             <div class="url-list" id="urlList"></div>
                             <button type="button" class="btn btn-add btn-small" onclick="addUrlInput()">+ 添加订阅源</button>
-                            <div class="help-text">支持多个 Clash 订阅源地址；同一时间只能 <b>启用一个</b>，全部关闭将自动启用「故障直连」兜底。启用后按「更新间隔」在北京时间凌晨 3 点自动拉取；也可随时「手动更新」。订阅由服务提供时只读本地缓存，不会实时请求上游。</div>
+                            <div class="help-text">支持多个 Clash 订阅源地址；同一时间只能 <b>启用一个</b>，全部关闭将自动启用「故障直连」兜底。启用后按「更新间隔」（每日/每三日/每周）在北京时间凌晨 5 点自动拉取，到点到期必拉、不受手动更新时间影响；也可随时「手动更新」。订阅由服务提供时只读本地缓存，不会实时请求上游。</div>
                         </div>
 
                         <!-- 自动选择 / 故障转移 -->
@@ -1509,7 +1509,7 @@
                 // 从未更新：显示未更新
                 if (status.ok && status.hasData) {
                     timeValue.textContent = formatUpdateTime(status.updatedAt);
-                    timeValue.className = 'url-status-value ok';
+                    timeValue.className = 'url-status-value js-status-time ok';
                 } else if (!status.ok && status.lastAttemptAt) {
                     // 失败态：若有重试计划，显示「重试中 x/4」；4 次用尽则显示「已停止重试」
                     let retryTag = '';
@@ -1519,10 +1519,10 @@
                         retryTag = ' · 已停止重试';
                     }
                     timeValue.textContent = '失败' + (status.error ? '（' + status.error + '）' : '') + retryTag;
-                    timeValue.className = 'url-status-value fail';
+                    timeValue.className = 'url-status-value js-status-time fail';
                 } else {
                     timeValue.textContent = '未更新';
-                    timeValue.className = 'url-status-value';
+                    timeValue.className = 'url-status-value js-status-time';
                 }
             }
             if (proxyCount) {
@@ -1609,11 +1609,18 @@
             statusRow.appendChild(timeItem);
 
             const intervalItem = document.createElement('span');
-            intervalItem.className = 'url-status-item url-interval-radios';
-            intervalItem.innerHTML = '<span class="url-status-label">更新间隔</span>' +
+            intervalItem.className = 'url-status-item';
+            const intervalLabel = document.createElement('span');
+            intervalLabel.className = 'url-status-label';
+            intervalLabel.textContent = '更新间隔';
+            const intervalRadios = document.createElement('span');
+            intervalRadios.className = 'url-interval-radios';
+            intervalRadios.innerHTML =
                 '<label><input type="radio" name="interval-' + (urlIndex == null ? 'new' : urlIndex) + '" value="daily" class="js-interval"' + (updateInterval === 'daily' ? ' checked' : '') + '>每日</label>' +
                 '<label><input type="radio" name="interval-' + (urlIndex == null ? 'new' : urlIndex) + '" value="3days" class="js-interval"' + (updateInterval === '3days' ? ' checked' : '') + '>三日</label>' +
                 '<label><input type="radio" name="interval-' + (urlIndex == null ? 'new' : urlIndex) + '" value="weekly" class="js-interval"' + (updateInterval === 'weekly' ? ' checked' : '') + '>每周</label>';
+            intervalItem.appendChild(intervalLabel);
+            intervalItem.appendChild(intervalRadios);
             statusRow.appendChild(intervalItem);
 
             const refreshBtn = document.createElement('button');
@@ -1637,9 +1644,11 @@
                     const data = await resp.json();
                     if (!resp.ok) throw new Error(data.error || '更新失败');
                     // 立即回显：成功=新更新时间，失败=失败原因（数据已写入本地文件，重启 Docker 不丢）
-                    applyUrlStatus(card, data.status);
+                    applyUrlStatus(statusRow, data.status);
                     showToast(data.status.ok ? '订阅源更新成功' : '订阅源更新失败: ' + data.status.error, data.status.ok ? 'success' : 'error');
                 } catch (err) {
+                    // 请求本身失败（HTTP 错误/网络异常）也立即显示失败态，不让界面停留在旧时间
+                    applyUrlStatus(statusRow, { ok: false, error: err.message, lastAttemptAt: Date.now(), retryCount: 0, nextRetryAt: null });
                     showToast('手动更新失败: ' + err.message, 'error');
                 } finally {
                     refreshBtn.disabled = false;

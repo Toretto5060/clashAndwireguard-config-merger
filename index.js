@@ -870,7 +870,7 @@ app.get('/config/:configName/:token', async (req, res) => {
     console.log(`\n✓ 订阅请求 [${token}]: ${configName}${wireguardConfigs[configName] ? '' : '（无 WG 配置，仅生成订阅）'}`);
 
     // 订阅端点只读本地源缓存，不再实时请求上游订阅源。
-    // 定时（凌晨3点）与手动刷新负责更新 sourceStore。
+    // 定时（凌晨5点，见 AUTO_REFRESH_HOUR）与手动刷新负责更新 sourceStore。
     const lastAttemptAt = Date.now();
     const enabledItems = (Array.isArray(appConfig.configUrls) ? appConfig.configUrls : [])
       .filter(item => item && item.enabled === true && item.url);
@@ -1102,8 +1102,10 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-// 凌晨 3 点（北京时间）自动刷新订阅源：每 10 分钟检查一次，同一天只跑一次。
-// 每个源是否到期由 sourceStore.isDue() 按 updateInterval（daily/3days/weekly）与上次成功时间判断。
+// 凌晨 5 点（北京时间）自动刷新订阅源：每 10 分钟检查一次，同一天只跑一次。
+// 到点按各源所选间隔（daily/3days/weekly）判断是否该拉，到期必拉；
+// 判断基准为「上次定时调度日」，与手动更新/上次成功时间解耦。
+const AUTO_REFRESH_HOUR = 5; // 北京时间小时（24 小时制），改这里即可调整自动更新时刻
 let lastAutoRefreshDay = null;
 function beijingDateParts(now) {
   const fmt = new Intl.DateTimeFormat('en-CA', {
@@ -1119,13 +1121,13 @@ async function maybeAutoRefresh() {
   const p = beijingDateParts(now);
   const day = `${p.year}-${p.month}-${p.day}`;
   const hour = parseInt(p.hour, 10);
-  if (hour !== 3) return;
+  if (hour !== AUTO_REFRESH_HOUR) return;
   if (lastAutoRefreshDay === day) return;
   lastAutoRefreshDay = day;
   const enabled = (Array.isArray(appConfig.configUrls) ? appConfig.configUrls : [])
     .filter(item => item && item.enabled === true && item.url);
   if (enabled.length === 0) return;
-  console.log(`[定时更新] 北京时间 ${day} 03:00，检查 ${enabled.length} 个订阅源的更新间隔...`);
+  console.log(`[定时更新] 北京时间 ${day} ${String(AUTO_REFRESH_HOUR).padStart(2, '0')}:00，检查 ${enabled.length} 个订阅源的更新间隔...`);
   try {
     const results = await sourceStore.refreshDueSources(enabled);
     console.log(`[定时更新] 完成，实际刷新 ${results.length} 个源`);
@@ -1133,8 +1135,8 @@ async function maybeAutoRefresh() {
     console.error('[定时更新] 异常:', err.message);
   }
 }
-// 启动补偿：服务一启动就检查所有启用源，到期/超期的立即拉一次，
-// 弥补容器在凌晨 3 点窗口停机而错过的更新（不依赖当前是不是 3 点）。
+// 启动补偿：服务一启动就按各源间隔检查所有启用源，到期的立即拉一次，
+// 弥补容器在凌晨 5 点窗口停机而错过的更新（不依赖当前是不是 5 点）。
 async function catchUpOnStartup() {
   const enabled = (Array.isArray(appConfig.configUrls) ? appConfig.configUrls : [])
     .filter(item => item && item.enabled === true && item.url);
@@ -1168,7 +1170,7 @@ async function checkFailedRetries() {
 
 setInterval(maybeAutoRefresh, 10 * 60 * 1000);
 setInterval(checkFailedRetries, sourceStore.RETRY_INTERVAL_MS);
-setTimeout(catchUpOnStartup, 2000); // 启动 2 秒后做一次补偿（覆盖错过 3 点窗口的情况）
+setTimeout(catchUpOnStartup, 2000); // 启动 2 秒后做一次补偿（覆盖错过 5 点窗口的情况）
 
 // 启动服务器
 app.listen(PORT, '0.0.0.0', () => {

@@ -40,14 +40,14 @@ function run() {
   assert.strictEqual(invalid.valid, false);
 
   assert.strictEqual(store.getSnapshot('https://a').hasData, false, '未刷新时无数据');
-  assert.strictEqual(store.isDue('https://a', 'daily'), true, '从未成功过应到期');
+  assert.strictEqual(store.isDue('https://a', 'daily'), true, '从未定时调度过应到期');
 
-  return store.refreshOne('https://a').then(snap => {
+  return store.refreshOne('https://a', { scheduledAt: Date.now() }).then(snap => {
     assert.strictEqual(snap.ok, true);
     assert.strictEqual(snap.proxyCount, 1);
     assert.strictEqual(snap.hasData, true);
     assert.ok(snap.updatedAt > 0);
-    assert.strictEqual(store.isDue('https://a', 'daily'), false, '刚成功不应到期(daily)');
+    assert.strictEqual(store.isDue('https://a', 'daily'), false, '今天已定时调度，daily 未到期');
     assert.strictEqual(store.isDue('https://a', 'weekly'), false);
     const oldUpdatedAt = snap.updatedAt;
 
@@ -85,7 +85,7 @@ function run() {
 
         // 持久化验证：清掉 require 缓存重新加载模块，模拟 Docker 重启后从文件读回
         mockMode = 'ok';
-        return store.refreshOne('https://persist').then(() => {
+        return store.refreshOne('https://persist', { scheduledAt: Date.now() }).then(() => {
             const before = store.getStatus('https://persist');
             assert.strictEqual(before.ok, true);
             assert.ok(before.updatedAt > 0);
@@ -98,15 +98,15 @@ function run() {
             assert.strictEqual(after.updatedAt, before.updatedAt, '重启后更新时间应一致');
             assert.ok(after.hasData, '重启后数据应保留');
 
-            // 错过补偿：把更新时间改成 8 天前，重启后 daily/3days/weekly 都应判到期
+            // 错过补偿：把调度基准改成 8 天前，重启后 daily/3days/weekly 都应判到期
             const raw = JSON.parse(fs.readFileSync(process.env.SOURCE_SUB_STORE_FILE, 'utf-8'));
-            raw.entries[reloaded.urlKey('https://persist')].updatedAt = Date.now() - 8 * 24 * 60 * 60 * 1000;
+            raw.entries[reloaded.urlKey('https://persist')].lastScheduledAt = Date.now() - 8 * 24 * 60 * 60 * 1000;
             fs.writeFileSync(process.env.SOURCE_SUB_STORE_FILE, JSON.stringify(raw, null, 2), 'utf-8');
             delete require.cache[require.resolve('../source-subscription-store')];
             const reloaded2 = require('../source-subscription-store');
-            assert.strictEqual(reloaded2.isDue('https://persist', 'daily'), true, '8 天未更新 daily 应到期');
-            assert.strictEqual(reloaded2.isDue('https://persist', '3days'), true, '8 天未更新 3days 应到期');
-            assert.strictEqual(reloaded2.isDue('https://persist', 'weekly'), true, '8 天未更新 weekly 应到期');
+            assert.strictEqual(reloaded2.isDue('https://persist', 'daily'), true, '8 天未调度 daily 应到期');
+            assert.strictEqual(reloaded2.isDue('https://persist', '3days'), true, '8 天未调度 3days 应到期');
+            assert.strictEqual(reloaded2.isDue('https://persist', 'weekly'), true, '8 天未调度 weekly 应到期');
         });
       });
     });
@@ -159,8 +159,51 @@ async function verifyRetry() {
   console.log('All source-store checks passed');
 }
 
+// 到点按间隔必拉 + 手动更新不拦截定时节奏
+async function verifyScheduled() {
+  const url = 'https://scheduled';
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1000;
+  mockMode = 'ok';
+
+  // 从未调度过：首次 5 点必拉
+  assert.strictEqual(store.isDue(url, 'weekly', now), true, '从未调度过应到期');
+  await store.refreshOne(url, { scheduledAt: now });
+  assert.strictEqual(store.isDue(url, 'daily', now + 1 * day), true, 'daily 次日到期');
+  assert.strictEqual(store.isDue(url, '3days', now + 2 * day), false, '3days 第 2 天未到期');
+  assert.strictEqual(store.isDue(url, '3days', now + 3 * day), true, '3days 第 3 天到期');
+  assert.strictEqual(store.isDue(url, 'weekly', now + 6 * day), false, 'weekly 第 6 天未到期');
+  assert.strictEqual(store.isDue(url, 'weekly', now + 7 * day), true, 'weekly 第 7 天到期');
+
+  // 手动更新（不带 scheduledAt）刷新 updatedAt，但不推进调度基准，不会拦截次日 5 点
+  await store.refreshOne(url);
+  assert.strictEqual(store.isDue(url, 'daily', now + 1 * day), true, '手动更新后 daily 次日仍应到期必拉');
+
+  // refreshDueSources 按间隔筛选，到期才拉并推进 lastScheduledAt
+  let calls = 0;
+  const origGet = axios.get;
+  axios.get = async (...args) => { calls++; return origGet(...args); };
+  try {
+    const r1 = await store.refreshDueSources([{ url, enabled: true, updateInterval: 'daily' }]);
+    assert.strictEqual(calls, 0, '当日已调度，refreshDueSources 不应重复拉');
+    assert.strictEqual(r1.length, 0);
+    // 模拟次日 5 点：把 lastScheduledAt 回拨一天
+    const raw = JSON.parse(fs.readFileSync(process.env.SOURCE_SUB_STORE_FILE, 'utf-8'));
+    raw.entries[store.urlKey(url)].lastScheduledAt = now - day;
+    fs.writeFileSync(process.env.SOURCE_SUB_STORE_FILE, JSON.stringify(raw, null, 2), 'utf-8');
+    const r2 = await store.refreshDueSources([{ url, enabled: true, updateInterval: 'daily' }]);
+    assert.strictEqual(calls, 1, '次日到期应必拉 1 次');
+    assert.strictEqual(r2.length, 1, 'refreshDueSources 应返回 1 个结果');
+    assert.strictEqual(r2[0].ok, true);
+  } finally {
+    axios.get = origGet;
+  }
+  console.log('All scheduled checks passed');
+}
+
 run()
   .then(verifyRetry)
+  .then(verifyScheduled)
   .catch(err => { console.error(err); process.exitCode = 1; })
   .finally(() => {
     axios.get = realGet;
